@@ -119,6 +119,9 @@ void VarDeclReplacer::run(const clang::ast_matchers::MatchFinder::MatchResult& r
         return;
     }
 
+    if (!bkend_target.empty() && bkend_target[0] == "gaudi")
+        return;
+
     if (const clang::CXXNewExpr* NE = result.Nodes.getNodeAs<clang::CXXNewExpr>("new-queue")) {
         const clang::CXXRecordDecl* Record = NE->getAllocatedType()->getAsCXXRecordDecl();
         if (!Record || Record->getQualifiedNameAsString() != "sycl::queue")

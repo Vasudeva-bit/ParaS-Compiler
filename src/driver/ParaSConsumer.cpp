@@ -47,16 +47,6 @@ ParaSConsumer::ParaSConsumer(clang::Rewriter& r, clang::Rewriter& headerRewriter
       vdr_callback(r, backend_target), lambda_callback(r, headerRewriter, backend_target),
       rewriter_(r), backend_target_(backend_target) {
 
-    matchers.addMatcher(clang::ast_matchers::traverse(
-                            clang::TK_IgnoreUnlessSpelledInSource,
-                            clang::ast_matchers::callExpr(clang::ast_matchers::callee(
-                                clang::ast_matchers::memberExpr(
-                                    clang::ast_matchers::member(
-                                        clang::ast_matchers::hasName("sycl::queue::submit")))
-                                    .bind("memberexpr"))))
-                            .bind("submitCall"),
-                        &s_callback);
-
     matchers.addMatcher(
         traverse(
             clang::TK_IgnoreUnlessSpelledInSource,
@@ -79,6 +69,16 @@ ParaSConsumer::ParaSConsumer(clang::Rewriter& r, clang::Rewriter& headerRewriter
                             .bind("parallelforCall"))))))
             .bind("submit-with-parallelfor"),
         &s_callback);
+
+    matchers.addMatcher(clang::ast_matchers::traverse(
+                            clang::TK_IgnoreUnlessSpelledInSource,
+                            clang::ast_matchers::callExpr(clang::ast_matchers::callee(
+                                clang::ast_matchers::memberExpr(
+                                    clang::ast_matchers::member(
+                                        clang::ast_matchers::hasName("sycl::queue::submit")))
+                                    .bind("memberexpr"))))
+                            .bind("submitCall"),
+                        &s_callback);
 
     matchers.addMatcher(
         clang::ast_matchers::traverse(

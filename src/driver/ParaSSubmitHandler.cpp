@@ -43,6 +43,8 @@ const clang::Expr* stripExpr(const clang::Stmt* stmt) {
             expr = materialized->getSubExpr()->IgnoreParenImpCasts();
         else if (const auto* bound = llvm::dyn_cast<clang::CXXBindTemporaryExpr>(expr))
             expr = bound->getSubExpr()->IgnoreParenImpCasts();
+        else if (const auto* funcCast = llvm::dyn_cast<clang::CXXFunctionalCastExpr>(expr))
+            expr = funcCast->getSubExpr()->IgnoreParenImpCasts();
         else
             return expr;
     }
@@ -114,7 +116,7 @@ bool isVectorAddKernel(const clang::CallExpr* parallelFor, std::string& count,
         return false;
     clang::QualType rangeType = parallelFor->getArg(0)->getType().getCanonicalType();
     if (rangeType->isReferenceType())
-        rangeType = rangeType->getNonReferenceType().getCanonicalType();
+        rangeType = rangeType.getNonReferenceType().getCanonicalType();
     const auto* rangeDecl = rangeType->getAsCXXRecordDecl();
     const auto* rangeSpec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(rangeDecl);
     if (!rangeSpec || rangeSpec->getSpecializedTemplate()->getQualifiedNameAsString() != "sycl::range" ||

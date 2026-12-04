@@ -68,6 +68,8 @@ void process_file(const std::string& inputfile, const std::string& outputfile,
         if (!bkend_target[0].empty()) {
             if (bkend_target[0] == "cuda" || bkend_target[0] == "hip") {
                 fout << "#include \"kem_gpu/gpu_threadpool.hpp\"\n";
+            } else if (bkend_target[0] == "gaudi") {
+                fout << "#include \"kem/threadpool.hpp\"\n";
             }
         } else {
             fout << "#include \"kem/threadpool.hpp\"\n";
@@ -82,6 +84,8 @@ void process_file(const std::string& inputfile, const std::string& outputfile,
             if (!bkend_target[0].empty()) {
                 if (bkend_target[0] == "cuda" || bkend_target[0] == "hip") {
                     fout << "#include \"kem_gpu/gpu_threadpool.hpp\"\n";
+                } else if (bkend_target[0] == "gaudi") {
+                    fout << "#include \"kem/threadpool.hpp\"\n";
                 }
             } else {
                 fout << "#include \"kem/threadpool.hpp\"\n";

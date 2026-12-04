@@ -40,12 +40,12 @@ struct host_alloc_record {
     usm::alloc kind;
 };
 inline std::mutex& host_registry_mutex() {
-    static std::mutex m;
-    return m;
+    static auto* m = new std::mutex();
+    return *m;
 }
 inline std::map<std::uintptr_t, host_alloc_record>& host_registry() {
-    static std::map<std::uintptr_t, host_alloc_record> r;
-    return r;
+    static auto* r = new std::map<std::uintptr_t, host_alloc_record>();
+    return *r;
 }
 inline void register_host_alloc(void* p, std::size_t bytes, usm::alloc kind) {
     std::lock_guard<std::mutex> lock(host_registry_mutex());
