@@ -96,8 +96,11 @@ On **NVIDIA (CUDA)** and **AMD (HIP)** GPUs, Clang *itself* already provides nat
 - Both `driver.cpp` (`row0` for LibTooling) and `Executor.cpp` (`prefix` for final compilation/linking) skip `-x <backend>`, `--offload-arch=<arch>`, and `--cuda-host-only` when targeting `gaudi`, keeping compilation in ordinary host C++ mode.
 
 #### B. Preprocessor & Queue Type Consistency (`src/driver/Preprocessor.cpp`, `src/driver/ParaSVarDeclHandler.cpp`)
-- **`Preprocessor.cpp`**: For `bkend_target[0] == "gaudi"`, inserts `#include "kem/threadpool.hpp"` alongside `<sycl/sycl.hpp>`. Without this, `sycl::handler::parallel_for`, `handler::memcpy`, and `handler::memset` remain undefined declarations during Pass 1, and `threadpool` is an incomplete type.
-- **`ParaSVarDeclHandler.cpp`**: For CUDA/HIP/CPU, `VarDeclReplacer` rewrites `sycl::queue` to `cuda_threadpool`/`rocm_threadpool`/`threadpool`. Initially, `new-queue` (`new sycl::queue(...)`) rewrote to `new threadpool(...)` under Gaudi while `FieldDecl` (`sycl::queue*`) did not—breaking `torch_paras`'s `Queue::Impl`. Adding an early return for `bkend_target[0] == "gaudi"` (right after `vec-braced-*` handling) keeps `sycl::queue` consistent everywhere on Gaudi.
+- **`Preprocessor.cpp`**: For `bkend_target[0] == "gaudi"`, inserts `#include "kem/threadpool.hpp"` alongside `<sycl/sycl.hpp>`. `sycl::handler::memcpy`, `handler::memset`, and `handler::parallel_for` are only declared in `handler.hpp` and defined in `kem/threadpool.hpp` (host) or `kem_gpu/gpu_threadpool.hpp` (CUDA/HIP); without `kem/threadpool.hpp`, `<sycl/queue.hpp>` fails Pass 1 compilation across `torch_paras` files.
+- **`ParaSVarDeclHandler.cpp` (Why `sycl::queue` is preserved instead of rewritten to `threadpool`)**:
+  - For CUDA/HIP, `VarDeclReplacer` rewrites `sycl::queue` → `cuda_threadpool`/`rocm_threadpool` because GPUs launch individual SIMT kernels through a threadpool. Gaudi is **not** a SIMT threadpool device—it executes **compiled SynapseAI graphs**, and `kem/threadpool.hpp`'s `threadpool` is hardcoded to `sycl::backend::host`.
+  - Initially, `new-queue` (`new sycl::queue(...)`) rewrote to `new threadpool(...)` under Gaudi while `FieldDecl` (`sycl::queue*`) and return types (`sycl::queue&`) did not—breaking `torch_paras`'s `Queue::Impl` (`sycl::queue* = new threadpool(...)`).
+  - Adding an early return for `bkend_target[0] == "gaudi"` (right after `vec-braced-*` handling) keeps `sycl::queue` intact everywhere on Gaudi, preserving `backend::gaudi` device identity and multi-TU C++ header/ABI consistency (`sycl::queue& Queue::sycl_queue()`), while `ParaSSubmitHandler` lowers `q.submit(...)` directly to SynapseAI graph execution.
 
 #### C. AST Matcher Ordering & Kernel Lowering (`src/driver/ParaSConsumer.cpp`, `src/driver/ParaSSubmitHandler.cpp`)
 - **Matcher priority (`ParaSConsumer.cpp`)**: `submit-with-parallelfor` is registered **before** `submitCall`. Both match `sycl::queue::submit(...)` and share `ProcessedCallSites`; registering `submitCall` first previously caused it to hijack `parallel_for` submissions into `unsupported_kernel` before `submit-with-parallelfor` could run.
@@ -121,10 +124,14 @@ Implemented against the real SynapseAI `1.22.1` `synapse_api.h` surface verified
   3. **Graph & recipe**: Creates `"add_fwd_f32"` node (`synNodeCreate`), compiles via `synGraphCompile`, queries `synWorkspaceGetSize`, and retrieves tensor IDs via `synTensorRetrieveIds(recipe, names, ids, 3)`.
   4. **DMA & Launch**: Allocates pinned host memory (`synHostMalloc`), device HBM (`synDeviceMalloc`), copies inputs (`HOST_TO_DRAM`), launches `synLaunch(rt.stream, launchTensors, 3, workspace, recipe, 0)`, copies output (`DRAM_TO_HOST`), calls `synStreamSynchronize`, `memcpy`s back to `c`, and cleans up all per-call handles under mutex protection.
 
-#### E. USM Host Registry Lifetime (`include/sycl/usm_alloc.hpp`)
-- Under Gaudi, `sycl::malloc_shared` falls through to `posix_memalign` + `register_host_alloc(...)` in `usm_alloc.hpp`.
-- `host_registry_mutex()` and `host_registry()` were changed from function-local static value objects to heap-allocated immortal singletons (`new std::mutex()`, `new std::map<...>()`).
-- **Why**: In `torch_paras`, `MemoryPool` (`DeviceState`) is constructed *before* the first `malloc_shared` call, so C++ reverse-order destruction previously destroyed `host_registry()`'s `std::map` *before* `~MemoryPool()` → `Queue::dealloc()` → `unregister_host_alloc()`, causing a `SIGSEGV` in `_Rb_tree_rebalance_for_erase` at Python exit.
+#### E. USM Without Hardware UVMA & Host Registry Lifetime (`include/sycl/usm.hpp`, `include/sycl/usm_alloc.hpp`)
+- **Why `malloc_shared` uses host memory + software staging (no hardware UVMA on Gaudi):**
+  - Unlike NVIDIA (`cudaMallocManaged`) or AMD (`hipMallocManaged`), **Intel Gaudi 2 has no hardware page-faulting Unified Virtual Memory (UVMA)** across PCIe, and the CPU cannot dereference a Gaudi HBM address (`uint64_t`).
+  - In SYCL 2020, USM is an API contract rather than a hardware requirement: on non-UVMA accelerators, `malloc_device` maps to device HBM (`synDeviceMalloc`), `malloc_host` maps to pinned DMA-accessible host RAM (`synHostMalloc`), and `malloc_shared` must be managed in software.
+  - In v0.1, `sycl::malloc_shared` falls through to `posix_memalign` + `register_host_alloc(...)` in host RAM, and `::paras_gaudi::add_f32` emulates shared-memory semantics at kernel launch via `synHostMalloc` + `synDeviceMalloc` + `HOST_TO_DRAM` / `DRAM_TO_HOST` DMA copies (in v0.5, this upgrades to persistent `synDeviceMalloc` HBM buffers with dirty-tracked/explicit DMA sync).
+- **Immortal `host_registry()` singleton (`usm_alloc.hpp`)**:
+  - `host_registry_mutex()` and `host_registry()` were changed from function-local static value objects to heap-allocated immortal singletons (`new std::mutex()`, `new std::map<...>()`).
+  - **Why**: In `torch_paras`, `MemoryPool` (`DeviceState`) is constructed *before* the first `malloc_shared` call, so C++ reverse-order destruction previously destroyed `host_registry()`'s `std::map` *before* `~MemoryPool()` → `Queue::dealloc()` → `unregister_host_alloc()`, causing a `SIGSEGV` in `_Rb_tree_rebalance_for_erase` at Python exit.
 
 #### F. Device Identity, Discovery & Selectors
 - **`include/sycl/device.hpp` & `src/pruntime_system/device.cpp`**: Adds `backend::gaudi` and `platform("gaudi")`. Vendor `"Intel Gaudi"` maps to `backend::gaudi` and `platform("gaudi")`.
