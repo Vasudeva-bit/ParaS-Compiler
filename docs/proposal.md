@@ -24,6 +24,21 @@ Rather than attempting full general-purpose SYCL-to-TPC IR lowering upfront, thi
 | **v0.5** *(Next)* | Real AI/PyTorch workloads without per-op CPU round-trips | Expanded AST/library dispatch + recipe cache + async stream/events + Synapse MME/TPC GUIDs (`gemm`, `binary_with_alpha_fwd_f32`, `relu`, etc.) | Persistent HBM residency (`sycl::malloc_device` → `synDeviceMalloc`, host-pinned `synHostMalloc`, lazy/explicit D2H) | Native `accelerator` discovery in `torch_paras`, multi-dim tensors, `bf16`/`fp16`/`f32`, MLP & small transformer blocks |
 | **v1.0** *(Full Parity)* | Arbitrary SYCL 2020 execution on Gaudi | **ParaS IR** lowering → Synapse graph fusion + **TPC-LLVM** custom kernel ELF compilation | Full SYCL 2020 USM (`device`, `host`, `shared`) + accessors + `sycl::buffer` + multi-card HCCL | Full `Framework-Torch-ParaS` operator parity & multi-Gaudi scaling |
 
+### 1.1 Why ParaS IR Is Essential for Gaudi (Unlike NVIDIA / AMD GPUs)
+
+On **NVIDIA (CUDA)** and **AMD (HIP)** GPUs, Clang *itself* already provides native SIMT device backends (`nvptx` / `amdgcn`). ParaS only needs thin AST/source rewriting to turn a SYCL lambda into a `__global__` function, and Clang + the GPU driver handle register allocation, scheduling, and ISA generation.
+
+**Intel Gaudi is fundamentally different** in three ways that break AST-only rewriting:
+
+1. **Two Distinct Compute Engines (MME vs. TPC):**
+   - Matrix operations (`matmul` / `conv`) must target the **MME** via high-level Synapse GUIDs (`gemm`), while elementwise and custom kernels target **TPC** cores.
+   - An AST string matcher cannot reliably recognize `gemm` inside arbitrary loops, helper functions, or PyTorch `TensorIterator` templates—whereas **ParaS IR** can match linear-algebra idioms at the IR level and route them to MME.
+2. **Graph-Level Compilation & SRAM Fusion (Not Isolated Kernel Launches):**
+   - GPUs launch independent kernels asynchronously onto a stream. Gaudi relies on **SynapseAI compiling a multi-node graph (`synGraphHandle`)** so adjacent ops fuse in on-chip SRAM instead of round-tripping through HBM.
+   - Per-`q.submit` AST rewriting forces one isolated graph per submission. **ParaS IR** preserves dataflow across command groups so multiple ops can be lowered into a single fused Synapse graph.
+3. **Custom Kernels Require `tpc-clang` Lowering:**
+   - Arbitrary SYCL `parallel_for` / `nd_range` kernels have no native Clang offload target on Gaudi. **ParaS IR** provides the backend-independent representation needed to lower loop nests, `nd_item` indexing, and local memory into **TPC-C / LLVM IR** for `tpc-clang` to compile into Synapse-loadable TPC ELFs.
+
 ---
 
 ## 2. v0.1 Architecture & Implementation (Verified on Hardware)
