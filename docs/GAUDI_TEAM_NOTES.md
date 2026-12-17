@@ -1,6 +1,8 @@
 # Gaudi 2 engineering handoff and ParaS team notes
 
 Review base `upstream/main` at `ef073a2`, implementation through `746d88d`.
+For subsequent fixes and regression coverage, see the
+[audit follow-up](GAUDI_AUDIT.md#follow-up-on-pg_v05).
 Use [the build and API guide](GAUDI.md) for commands, [the audit](GAUDI_AUDIT.md)
 for release decisions and [the IR plan](GAUDI_POST_IR.md) for future compiler work.
 

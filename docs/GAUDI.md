@@ -12,6 +12,11 @@ Build and install ParaS as usual with LLVM 21. Use C++20 for applications.
 The target SDK is SynapseAI 1.22.1. Provide both `synapse_api.h` and
 `perf_lib_layer_params.h` on the include path. Use the same target and
 fallback settings for every translation unit in an executable or extension.
+Rebuild and reinstall the compiler, headers and `libDeviceDiscoveryModule.so`
+together. All consumers must use one copy of that shared library and a
+compatible C++ ABI. It now exports the versioned Gaudi registry without
+requiring the SDK at compiler build time. Rebuild existing extensions and
+keep provider libraries loaded until their queues and allocations are gone.
 
 ```bash
 hl-smi -Q name,module_id --format=csv,noheader,nounits
@@ -89,16 +94,21 @@ void scaled_relu(sycl::queue &q, const float *x, const float *y,
 Queue copies share a stream. Submissions on one stream are serialized even
 without the in-order property. Independent queues have separate streams.
 Same-module dependencies use native stream waits. Foreign dependencies use a
-host wait. Keep buffers alive through completion. Free synchronizes the owning
-device, so reuse allocations in hot loops. The USM registry lives for the
-process lifetime to support late frees from extension destructors.
+host wait. Keep buffers alive through completion, especially for host tasks.
+Free waits on the last recorded use of the allocation on each participating
+stream. A native address exported via interop also requires a device wait,
+since outside code can submit work on other streams. Failed submission
+recovery may need that wait as well. If free throws, the allocation stays
+registered and rejects new submissions. Retry free after resolving the
+failure. The process-lifetime registry supports late extension destructors.
 
 Each stream retains up to 128 recipes keyed by GUID, types, shapes and
 parameters, including the exact alpha bits. Strides follow from the
 contiguous shape. Each recipe retains its tensor IDs and workspace size.
 Workspace, temporary outputs for in-place operations, staging buffers and
-native events are reused. Growing a live scratch buffer or clearing a full
-cache synchronizes the stream. Queue profiling uses host timestamps.
+native events are reused. A miss at capacity replaces the least recently
+used recipe after waiting for its last use. Growing a live scratch buffer
+can still synchronize the stream. Queue profiling uses host timestamps.
 
 ## Supported operations
 
@@ -154,8 +164,12 @@ means the runtime could not confirm that `libtpc_kernels.so` loaded. Set
 
 Use `q.parasSYCL_enqueue_custom_operation` to enqueue native work in stream
 order. The returned event covers work submitted to that stream by the
-callback. A `handler::host_task` waits for earlier work before invoking the
-callback synchronously.
+callback. A `handler::host_task` runs on a worker after earlier commands
+and dependencies complete. The event includes native work queued in the
+callback. Subsequent device submissions on the same queue can block until
+that task completes. Capture by value or keep referenced objects alive.
+Use `wait_and_throw()` to deliver task errors to the async handler. Without
+a handler, it rethrows the error. A plain wait only waits for completion.
 
 ```cpp
 constexpr auto backend = sycl::backend::gaudi;
@@ -183,7 +197,9 @@ companion project is modified by this backend.
 
 ## Verification
 
-Run from the repository root with the installed `parascc` on PATH. Override
+These tests are opt-in. Run them after rebuilding and installing a Gaudi
+change. They do not run on every ParaS commit. From the repository root,
+put the matching `parascc` on PATH and use a C++20 host compiler. Override
 `PARASCC`, `CXX`, `SYNAPSE_INCLUDE` and `SYNAPSE_LIB` for other installations.
 
 ```bash
@@ -193,12 +209,22 @@ GAUDI_TEST_MODULE=0 tests/gaudi/run.sh hardware
 tests/gaudi/run.sh hardware
 ```
 
-The first two modes require SDK headers only. They use two simulated module
-IDs and an eager CPU test double. They check compiler output, rejection and
-fallback, event calls, memory bounds, operation results, cache reuse,
-absence of host transfers on repeated device operations, and late frees in
-a multi-translation-unit shared library. The sanitizer mode adds ASan and
-UBSan. The mock cannot validate asynchronous timing or SDK kernel support.
+The first two modes work on Linux without hardware or an SDK. When the
+default SDK headers are absent the runner uses isolated test declarations
+in `tests/gaudi/stubs`. They are never installed. Set `SYNAPSE_INCLUDE`
+explicitly to require SDK headers and catch signature changes. The sanitizer
+mode adds ASan and UBSan. The mock uses two simulated modules and eager CPU
+operations, so it cannot validate DMA timing, the SDK ABI or installed GUIDs.
+
+| Test | Regression coverage |
+|---|---|
+| [smoke.cpp](../tests/gaudi/smoke.cpp) | Selection, queue copies, native waits, DMA, fill, bounds, interop, operations, zero K, nonuniform weights and warm launches without host transfers |
+| [regression.cpp](../tests/gaudi/regression.cpp) and [provider.cpp](../tests/gaudi/provider.cpp) | Hidden-library allocation and cross-boundary free, last-use waits, protected padding, failed frees, recovery, callback ordering and errors, eviction at 129 shapes |
+| [fallback.cpp](../tests/gaudi/fallback.cpp) | Rejection by default, explicit CPU fallback and safety checks for device memory |
+| [types.cpp](../tests/gaudi/types.cpp) and [teardown.cpp](../tests/gaudi/teardown.cpp) | Mixed-precision compilation, named kernels and late frees across translation units |
+
+The runner also checks transformed source and the queue-rewrite opt-out.
+A timeout guards the asynchronous ordering tests. Run with assertions enabled.
 
 The hardware mode links `-lSynapse` and defaults to all visible Gaudi 2
 modules. On hcn04, confirm the installed 1.22.1 headers and libraries,

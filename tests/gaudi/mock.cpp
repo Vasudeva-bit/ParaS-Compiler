@@ -53,6 +53,15 @@ struct InternalRecipeHandle : InternalGraphHandle {};
 
 int compiles, launches, waits, synced, copies, device_allocs;
 static int live_tensors;
+int device_syncs, event_syncs, acquisitions;
+bool fail_alloc, fail_free, fail_device_sync, fail_event_sync, fail_record,
+    fail_stream_sync, fail_launch, fail_compile;
+
+static bool inject(bool &flag) {
+  bool fail = flag;
+  flag = false;
+  return fail;
+}
 
 synStatus synInitialize() { return synSuccess; }
 synStatus synTPCLibraryGetVersionSize(uint32_t *n) {
@@ -66,18 +75,28 @@ synStatus synTPCLibraryGetVersions(const char **names, uint32_t *v) {
 }
 synStatus synDeviceAcquireByModuleId(synDeviceId *d, synModuleId module) {
   assert(module == 2 || module == 5);
+  ++acquisitions;
   *d = module + 10;
   return synSuccess;
 }
 synStatus synDeviceRelease(synDeviceId) { return synSuccess; }
-synStatus synDeviceSynchronize(synDeviceId) { return synSuccess; }
+synStatus synDeviceSynchronize(synDeviceId) {
+  ++device_syncs;
+  return inject(fail_device_sync) ? synFail : synSuccess;
+}
 synStatus synDeviceMalloc(synDeviceId, uint64_t n, uint64_t, uint32_t,
                           uint64_t *p) {
+  if (inject(fail_alloc)) {
+    *p = 123; // On failure SDK output parameters cannot be trusted.
+    return synFail;
+  }
   ++device_allocs;
   *p = uintptr_t(std::malloc(n));
   return synSuccess;
 }
 synStatus synDeviceFree(synDeviceId, uint64_t p, uint32_t) {
+  if (inject(fail_free))
+    return synFail;
   --device_allocs;
   std::free(reinterpret_cast<void *>(p));
   return synSuccess;
@@ -95,6 +114,8 @@ synStatus synStreamCreateGeneric(synStreamHandle *h, synDeviceId d, uint32_t) {
   return synSuccess;
 }
 synStatus synStreamSynchronize(synStreamHandle) {
+  if (inject(fail_stream_sync))
+    return synFail;
   ++synced;
   return synSuccess;
 }
@@ -108,6 +129,8 @@ synStatus synEventCreate(synEventHandle *e, synDeviceId d, uint32_t) {
 }
 synStatus synEventRecord(synEventHandle e, synStreamHandle s) {
   assert(e->device == s->device);
+  if (inject(fail_record))
+    return synFail;
   e->ready = false;
   return synSuccess;
 }
@@ -120,6 +143,9 @@ synStatus synEventQuery(synEventHandle e) {
   return e->ready ? synSuccess : synBusy;
 }
 synStatus synEventSynchronize(synEventHandle e) {
+  ++event_syncs;
+  if (inject(fail_event_sync))
+    return synFail;
   e->ready = true;
   return synSuccess;
 }
@@ -205,6 +231,8 @@ synStatus synNodeCreate(synGraphHandle g, const synTensor *in,
 }
 synStatus synGraphCompile(synRecipeHandle *r, synGraphHandle g, const char *,
                           const char *) {
+  if (inject(fail_compile))
+    return synFail;
   ++compiles;
   *r = new InternalRecipeHandle{*g};
   return synSuccess;
@@ -225,6 +253,8 @@ synStatus synTensorRetrieveIds(synRecipeHandle, const char **, uint64_t *ids,
 }
 synStatus synLaunch(synStreamHandle, const synLaunchTensorInfo *t, uint32_t n,
                     uint64_t ws, synRecipeHandle r, uint32_t) {
+  if (inject(fail_launch))
+    return synFail;
   ++launches;
   assert(ws);
   for (unsigned i = 0; i < n; ++i)

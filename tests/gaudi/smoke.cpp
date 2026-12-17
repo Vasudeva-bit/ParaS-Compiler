@@ -209,6 +209,39 @@ static void exercise(sycl::device card) {
   gemm(q, {2, 1, 1}, 3, a, b, c);
   q.copy(c, result, 2).wait();
   assert(result[0] == -12 && result[1] == 6);
+  // A zero trip count stores the initial accumulator without reading A or B.
+  k = 0;
+  q.parallel_for(sycl::range<2>(m, n), [=](sycl::id<2> i) {
+    float sum = 0;
+    for (size_t j = 0; j < k; ++j)
+      sum += a[i[0] * k + j] * b[j * n + i[1]];
+    c[i[0] * n + i[1]] = sum;
+  });
+  q.copy(c, result, 4).wait();
+  for (int i = 0; i < 4; ++i)
+    assert(result[i] == 0);
+  const float *empty = nullptr;
+  addmm(q, m, k, n, a, empty, empty, c, 2, 3, true);
+  q.copy(c, result, 4).wait();
+  assert(result[0] == -9 && result[1] == -6 && result[2] == -9 &&
+         result[3] == -6);
+  linear(q, m, k, n, empty, empty, c, a);
+  q.copy(c, result, 4).wait();
+  assert(result[0] == -3 && result[3] == -2);
+  gemm(q, {2, 1, 2}, 0, empty, empty, shared);
+  q.wait();
+  for (int i = 0; i < 4; ++i)
+    assert(shared[i] == 0);
+  gemm(q, {0, 3}, 2, empty, empty, c).wait();
+
+  // Nonuniform rectangular weights expose transposition and layout mistakes.
+  float weights[] = {1, 2, 3, -2, 1, 4};
+  q.copy(weights, b, 6);
+  linear(q, 2, 3, 2, a, b, c);
+  q.copy(c, result, 4).wait();
+  assert(result[0] == -10 && result[1] == 0 && result[2] == 8 &&
+         result[3] == 9);
+
   bool rejected = false;
   try {
     q.fill(c + 1, 1.f, count);

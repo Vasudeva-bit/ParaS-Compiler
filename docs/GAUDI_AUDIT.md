@@ -2,7 +2,28 @@
 
 Reviewed `pg_v0.5` at `746d88d` against `ef073a2` on 17 December 2026.
 This review covers the current non-IR design. All changes suggested below
-are recommendations. No implementation fixes accompany this review.
+are recommendations for that revision. See the follow-up below for changes
+made after this audit.
+
+## Follow-up on pg_v0.5
+
+The findings below preserve the original evidence at `746d88d`. The
+[current regression suite](GAUDI.md#verification) covers these subsequent
+non-IR fixes.
+
+| Original finding | Follow-up and remaining limits |
+|---|---|
+| Hidden library ownership | One versioned registry in the discovery library shares card leases, initialization and USM. Tested with an independently built hidden-visibility provider and executable sharing one mock library. Unloading a provider with live objects or mixing incompatible C++ ABIs remains unsupported. |
+| Empty contraction | Zero K uses ordered zero initialization without touching the inputs. The normal bias and scaling path applies to addmm and linear. Tests cover empty batches of data, vector bias and device and shared destinations. |
+| Host task exceptions | Tasks now run on workers outside the submission lock. Tests delay a dependency, query the same queue, check ordering and verify single delivery with and without a handler. Device submission after a host task may block. Worker count and cross-queue contention still need stress testing. |
+| Bounds and recovery | Protected mapping padding is rejected. Failed free retains the record for retry and blocks reuse. Fault injection covers allocation, compilation, launch, record, stream drain, event and device synchronization and free. If both stream and device drain fail during destruction, the runtime logs and retains resources until process exit to avoid releasing live work. |
+| Synchronization and cache | Last-use events replace general device waits on free. Exported addresses and uncertain recovery retain conservative waits. Eviction waits only on the least recently used entry. Tests check call counts and reuse, not hardware speed. |
+
+**Current decision — continue hardware validation.** The mock confirms the
+listed behaviors. The target SDK, hardware concurrency, numerical edge cases
+and real performance still need independent evidence.
+
+## Original review at 746d88d
 
 **Decision — keep experimental.** The branch is suitable for controlled
 Gaudi 2 bring-up. It falls short of production readiness for a general
