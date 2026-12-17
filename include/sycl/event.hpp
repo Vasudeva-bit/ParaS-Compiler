@@ -77,7 +77,13 @@ struct event_state {
   std::shared_future<void> done;
   std::vector<event> deps;
   std::exception_ptr error;
+#if PARAS_GAUDI_BACKEND
+  std::atomic<bool> reported{false};
+  // The same native recording can also fence allocations and cached recipes.
+  std::shared_ptr<void> native_owner;
+#else
   bool reported = false;
+#endif
   std::function<void(std::vector<std::exception_ptr>)> report;
   bool profiling = false;
   std::uint64_t prof_submit = 0;
@@ -177,8 +183,13 @@ public:
   void paras_report_errors() const {
     for (auto &d : m_state->deps)
       d.paras_report_errors();
+#if PARAS_GAUDI_BACKEND
+    if (m_state->error && m_state->report &&
+        !m_state->reported.exchange(true)) {
+#else
     if (m_state->error && !m_state->reported && m_state->report) {
       m_state->reported = true;
+#endif
       m_state->report({m_state->error});
     }
   }
@@ -259,6 +270,10 @@ public:
 
 namespace detail {
 inline event_state::~event_state() {
+#if PARAS_GAUDI_BACKEND
+  if (native_owner)
+    return;
+#endif
   void *native = gpu_event.load();
   if (native != nullptr && gpu && gpu->release_event != nullptr)
     gpu->release_event(*gpu, native);
@@ -311,8 +326,22 @@ struct pending_events {
       std::lock_guard<std::mutex> lock(mtx);
       todo.swap(finished);
     }
+#if PARAS_GAUDI_BACKEND
+    for (auto it = todo.begin(); it != todo.end(); ++it) {
+      try {
+        it->paras_report_errors();
+      } catch (...) {
+        // The default reporter rethrows. Retain other task failures for
+        // subsequent wait_and_throw calls, including a failed dependency.
+        std::lock_guard<std::mutex> lock(mtx);
+        finished.insert(finished.end(), it, todo.end());
+        throw;
+      }
+    }
+#else
     for (auto &e : todo)
       e.paras_report_errors();
+#endif
   }
 };
 inline pending_events &all_host_tasks() {

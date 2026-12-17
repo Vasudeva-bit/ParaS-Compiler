@@ -43,13 +43,7 @@ template <> struct backend_return<backend::gaudi, queue> {
 template <>
 inline synDeviceId get_native<backend::gaudi, device>(const device &dev) {
   // A borrowed native handle must remain valid even before a queue exists.
-  static auto *mutex = new std::mutex;
-  static auto *owners =
-      new std::map<int, std::shared_ptr<paras_gaudi::detail::card>>;
-  std::lock_guard lock(*mutex);
-  auto &owner = (*owners)[dev.get_native_id()];
-  owner = paras_gaudi::detail::acquire(dev);
-  return owner->id;
+  return paras_gaudi::detail::acquire(dev, true)->id;
 }
 #endif
 

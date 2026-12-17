@@ -136,6 +136,8 @@ struct graph {
 };
 
 struct recipe {
+  uint64_t access = 0;
+  std::shared_ptr<fence> last_use;
   synRecipeHandle handle{};
   uint64_t workspace{};
   std::array<synLaunchTensorInfo, 3> bindings{};
@@ -200,14 +202,20 @@ inline void launch(stream &s, const node &n,
   if (it == s.recipes.end()) {
     auto compiled = std::make_shared<recipe>();
     compiled->compile(n);
-    // Never release recipes referenced by outstanding commands.
+    // Bound the cache without draining unrelated work or losing hot entries.
     if (s.recipes.size() >= 128) {
-      s.sync();
-      s.recipes.clear();
+      auto victim = std::min_element(
+          s.recipes.begin(), s.recipes.end(), [](const auto &a, const auto &b) {
+            return a.second->access < b.second->access;
+          });
+      victim->second->last_use->wait();
+      s.recipes.erase(victim);
     }
     it = s.recipes.emplace(std::move(key), std::move(compiled)).first;
   }
   auto &r = *it->second;
+  r.access = ++s.recipe_clock;
+  r.last_use = s.current;
   const auto count = args.size();
   const auto out = args.begin()[count - 1];
   auto tensors = r.bindings;
@@ -332,33 +340,42 @@ struct operation {
       return;
     }
     if (kind == op::gemm) {
-      if (dims.size() < 2 || dims.back() != columns || !inner)
+      if (dims.size() < 2 || dims.back() != columns)
         throw std::invalid_argument("Invalid Gaudi GEMM shape or row stride");
       a.dims.back() = inner;
       b.dims[b.dims.size() - 2] = transpose_b ? columns : inner;
       b.dims.back() = transpose_b ? inner : columns;
       synGEMMParams p(false, transpose_b);
-      auto dst = resolve(*s.owner, out, result.bytes());
+      auto dst = s.operand(out, result.bytes());
       bool combine = bias && beta != 0;
       bool scale = alpha != 1;
       auto product = combine || scale
                          ? address{s.reserve(4, result.bytes()), true, false}
                          : dst;
-      launch(s,
-             {dims.size() == 2 ? "gemm" : "batch_gemm",
-              {a, b, result},
-              &p,
-              sizeof p,
-              unsigned(transpose_b)},
-             {resolve(*s.owner, x, a.bytes()), resolve(*s.owner, y, b.bytes()),
-              product});
+      // An empty contraction produces zero without reading either operand.
+      // Keep the bias and scaling path for linear and addmm.
+      if (!inner) {
+        if (product.device)
+          check(synMemsetD8Async(product.value, 0, result.bytes(), s.handle()),
+                "synMemsetD8Async(empty GEMM)");
+        else
+          s.fill(static_cast<unsigned char *>(out),
+                 static_cast<unsigned char>(0), result.bytes());
+      } else
+        launch(s,
+               {dims.size() == 2 ? "gemm" : "batch_gemm",
+                {a, b, result},
+                &p,
+                sizeof p,
+                unsigned(transpose_b)},
+               {s.operand(x, a.bytes()), s.operand(y, b.bytes()), product});
       if (combine || scale) {
         tensor bias_tensor = result;
         if (vector_bias)
           bias_tensor.dims = {columns};
         address base{};
         if (combine)
-          base = resolve(*s.owner, bias, bias_tensor.bytes());
+          base = s.operand(bias, bias_tensor.bytes());
         if (!combine || beta != 1) {
           address zero{s.reserve(5, result.bytes()), true, false};
           check(synMemsetD8Async(zero.value, 0, result.bytes(), s.handle()),
@@ -386,7 +403,7 @@ struct operation {
       }
       return;
     }
-    auto src = resolve(*s.owner, x, bytes);
+    auto src = s.operand(x, bytes);
     if (kind >= op::sum && kind <= op::reduce_max) {
       if (!axes || axes >= (1u << dims.size()))
         throw std::invalid_argument("Invalid Gaudi reduction axes");
@@ -397,7 +414,7 @@ struct operation {
           result.dims[i] = 1;
           p.reductionDimensionMask |= 1u << (dims.size() - 1 - i);
         }
-      auto dst = resolve(*s.owner, out, result.bytes());
+      auto dst = s.operand(out, result.bytes());
       auto tmp =
           accumulate ? address{s.reserve(4, result.bytes()), true, false} : dst;
       launch(s,
@@ -415,9 +432,9 @@ struct operation {
                     result, result, dst, tmp, dst);
       return;
     }
-    auto dst = resolve(*s.owner, out, result.bytes());
+    auto dst = s.operand(out, result.bytes());
     if (kind <= op::fmax) {
-      binary_node(s, kind, a, b, src, resolve(*s.owner, y, bytes), dst, alpha);
+      binary_node(s, kind, a, b, src, s.operand(y, bytes), dst, alpha);
       return;
     }
     if (kind == op::cast) {

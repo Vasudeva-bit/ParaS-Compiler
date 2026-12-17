@@ -136,7 +136,7 @@ public:
 
   void paras_gaudi_fallback() {
     wait_for_dependencies();
-    std::lock_guard lock(gaudi_->submission_mutex);
+    auto lock = gaudi_->lock_ready();
     gaudi_->sync();
     // A generic closure is opaque and may capture pointers indirectly.
     std::lock_guard records(detail::usm_mutex());
@@ -211,13 +211,16 @@ public:
 
   template <typename FunctorT> void host_task(FunctorT &&hostFunction) {
 #if PARAS_GAUDI_BACKEND
-    paras_gaudi_enqueue([&](auto &s) {
-      s.sync();
-      if constexpr (std::is_invocable_v<FunctorT &, interop_handle>)
-        hostFunction(interop_handle(&s, backend::gaudi));
-      else
-        hostFunction();
-    });
+    if (!gaudi_)
+      throw std::invalid_argument("Gaudi host task requires a queue");
+    result_ = paras_gaudi::detail::stream::host_task(
+        gaudi_, deps_,
+        [fn = std::forward<FunctorT>(hostFunction)](auto &s) mutable {
+          if constexpr (std::is_invocable_v<decltype(fn) &, interop_handle>)
+            fn(interop_handle(&s, backend::gaudi));
+          else
+            fn();
+        });
 #else
     auto promise = std::make_shared<std::promise<void>>();
     std::vector<event> deps = deps_;

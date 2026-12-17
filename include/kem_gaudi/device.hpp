@@ -32,7 +32,9 @@
 #include <string>
 #include <vector>
 #include <sys/mman.h>
-#include "sycl/device.hpp"
+#include "registry.hpp"
+#include "sycl/event.hpp"
+#include <unistd.h>
 
 namespace paras_gaudi::detail {
 inline void check(synStatus status, const std::string &what) {
@@ -60,15 +62,15 @@ struct card {
   card(const card &) = delete;
 };
 
-inline std::shared_ptr<card> acquire(const sycl::device &dev) {
+inline std::shared_ptr<card> acquire(const sycl::device &dev,
+                                     bool borrow = false) {
   if (dev.get_backend() != sycl::backend::gaudi)
     throw std::invalid_argument("Expected a Gaudi queue or device");
   // Keep the registry alive for extension destructors. The last allocation or
   // stream releases its card. Synapse itself may be shared with other clients.
-  static auto *lock = new std::mutex;
-  static auto *cards = new std::map<int, std::weak_ptr<card>>;
-  std::lock_guard guard(*lock);
-  static const bool initialized = [] {
+  auto &state = registry_v1();
+  std::lock_guard guard(state.device_mutex);
+  std::call_once(state.initialized, [] {
     auto status = synInitialize();
     if (status != synAlreadyInitialized)
       check(status, "synInitialize");
@@ -79,22 +81,66 @@ inline std::shared_ptr<card> acquire(const sycl::device &dev) {
       if (synTPCLibraryGetVersions(names.data(), versions.data()) == synSuccess)
         for (auto name : names)
           if (name && std::strstr(name, "libtpc_kernels"))
-            return true;
+            return;
     }
     std::fputs("ParaS Gaudi: TPC PerfLib not detected. Set "
                "GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so before "
                "startup.\n",
                stderr);
-    return true;
-  }();
-  (void)initialized;
+  });
   const int module = dev.get_native_id();
-  auto &slot = (*cards)[module];
+  auto &slot = state.cards[module];
   auto result = slot.lock();
   if (!result)
     slot = result = std::make_shared<card>(module);
+  if (borrow)
+    state.borrowed[module] = result;
   return result;
 }
+
+// Keep only the recording alive, never the SYCL dependency chain or queue.
+// Once the last consumer releases it the native event can be re-recorded.
+struct fence {
+  using queue_state = sycl::detail::queue_gpu_state;
+  std::weak_ptr<queue_state> queue;
+  std::shared_ptr<std::atomic<bool>> retired;
+  std::shared_ptr<card> owner;
+  synEventHandle native{};
+  unsigned long long sequence = 0;
+  enum class phase { submitting, recorded, drained, uncertain };
+  std::atomic<phase> state{phase::submitting};
+
+  ~fence() {
+    if (!native)
+      return;
+    if (auto q = queue.lock(); q && state.load() == phase::recorded)
+      q->release_event(*q, native);
+    else
+      synEventDestroy(native);
+  }
+
+  void wait() const {
+    if (retired->load())
+      return;
+    switch (state.load()) {
+    case phase::submitting:
+      throw std::logic_error("Gaudi allocation still in submission");
+    case phase::drained:
+      return;
+    case phase::uncertain:
+      check(synDeviceSynchronize(owner->id),
+            "Gaudi failed submission recovery");
+      return;
+    case phase::recorded:
+      auto q = queue.lock();
+      if (q && q->completed.load() >= sequence)
+        return;
+      check(synEventSynchronize(native), "synEventSynchronize(last use)");
+      if (q)
+        q->note_completed(sequence);
+    }
+  }
+};
 
 // HBM virtual addresses can overlap across modules and with host addresses.
 // Reserve a unique inaccessible USM address range without committing host RAM.
@@ -105,12 +151,28 @@ struct allocation {
   size_t capacity;
   uint64_t raw_hbm = 0;
   uint64_t hbm = 0;
+  bool exported = false;
+  bool releasing = false;
+  bool quarantined = false;
+  std::map<const void *, std::shared_ptr<fence>> uses;
+
+  void wait() const {
+    for (auto &[key, last] : uses)
+      last->wait();
+    // Native addresses may have been submitted on streams unknown to ParaS.
+    if (exported)
+      check(synDeviceSynchronize(owner->id), "synDeviceSynchronize(interop)");
+  }
 
   allocation(const sycl::device &dev, bool device, size_t bytes, size_t mask)
       : owner(acquire(dev)), capacity(bytes) {
     if (device) {
-      base =
-          mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      static const size_t page = getpagesize();
+      if (!page || bytes > SIZE_MAX - (page - 1))
+        throw std::bad_alloc();
+      capacity = (bytes + page - 1) / page * page;
+      base = mmap(nullptr, capacity, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
+                  0);
       if (base == MAP_FAILED)
         throw std::bad_alloc();
       if (synDeviceMalloc(owner->id, bytes, 0, 0, &raw_hbm) != synSuccess) {
@@ -122,13 +184,19 @@ struct allocation {
       throw std::bad_alloc();
   }
   allocation(const allocation &) = delete;
-  ~allocation() {
-    if (hbm) {
-      synDeviceFree(owner->id, raw_hbm, 0);
-      munmap(base, capacity);
-    } else {
-      synHostFree(owner->id, base, 0);
+  synStatus release() {
+    auto status = hbm ? synDeviceFree(owner->id, raw_hbm, 0)
+                      : synHostFree(owner->id, base, 0);
+    if (status == synSuccess) {
+      if (hbm)
+        munmap(base, capacity);
+      base = nullptr;
     }
+    return status;
+  }
+  ~allocation() {
+    if (base)
+      release(); // rollback if registration failed
   }
 };
 } // namespace paras_gaudi::detail

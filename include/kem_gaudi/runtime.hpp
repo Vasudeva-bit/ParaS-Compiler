@@ -34,8 +34,7 @@ inline synStreamHandle get_native<backend::gaudi, queue>(const queue &q) {
 
 inline void handler::memcpy(void *dest, const void *src, size_t bytes) {
   paras_gaudi_enqueue([&](auto &s) {
-    s.copy(paras_gaudi::detail::resolve(*s.owner, dest, bytes),
-           paras_gaudi::detail::resolve(*s.owner, src, bytes), bytes);
+    s.copy(s.operand(dest, bytes), s.operand(src, bytes), bytes);
   });
 }
 inline void handler::memset(void *ptr, int value, size_t bytes) {

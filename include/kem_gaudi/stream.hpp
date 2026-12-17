@@ -23,6 +23,7 @@
 #include "kem/usm_core.hpp"
 #include "sycl/event.hpp"
 #include <array>
+#include <utility>
 #include <algorithm>
 
 namespace paras_gaudi::detail {
@@ -33,22 +34,46 @@ struct address {
   bool pinned;
 };
 
-inline address resolve(const card &owner, const void *ptr, size_t bytes) {
+inline address resolve(const card &owner, const void *ptr, size_t bytes,
+                       const std::shared_ptr<fence> &use = {}) {
   if (!ptr && bytes)
     throw std::invalid_argument("Null Gaudi operand");
   auto p = reinterpret_cast<uintptr_t>(ptr);
   std::lock_guard lock(sycl::detail::usm_mutex());
   auto &records = sycl::detail::usm_records();
   auto it = records.upper_bound(p);
+  // Aligned device tokens can have inaccessible padding on both sides.
+  if (it != records.end()) {
+    auto &next = it->second;
+    if (next.gaudi && next.gaudi->hbm &&
+        (p >= uintptr_t(next.base) || bytes > uintptr_t(next.base) - p))
+      throw std::out_of_range("Gaudi operation overlaps device reservation");
+  }
   if (it != records.begin()) {
     --it;
     const auto &r = it->second;
     const auto offset = p - it->first;
-    if (r.gaudi && (offset < r.bytes || (r.gaudi->hbm && offset == r.bytes))) {
-      if (bytes > r.bytes - offset)
+    if (r.gaudi &&
+        (offset < r.bytes ||
+         (r.gaudi->hbm &&
+          (offset == r.bytes || p - uintptr_t(r.base) < r.gaudi->capacity)))) {
+      if (offset > r.bytes || bytes > r.bytes - offset)
         throw std::out_of_range("Gaudi operation exceeds USM allocation");
       if (r.gaudi->owner->module != owner.module)
         throw std::invalid_argument("Gaudi USM belongs to another module");
+      auto &storage = *r.gaudi;
+      if (storage.releasing || storage.quarantined)
+        throw std::logic_error("Gaudi USM unavailable pending successful free");
+      if (use) {
+        auto key = use->queue.lock().get();
+        if (!storage.uses.contains(key))
+          std::erase_if(storage.uses, [](const auto &entry) {
+            return entry.second->retired->load();
+          });
+        storage.uses[key] = use;
+      } else {
+        storage.exported = true;
+      }
       if (r.gaudi->hbm)
         return {r.gaudi->hbm + offset, true, false};
       return {p, false, true};
@@ -60,12 +85,81 @@ inline address resolve(const card &owner, const void *ptr, size_t bytes) {
 struct recipe;
 struct stream : sycl::detail::queue_gpu_state {
   std::shared_ptr<card> owner;
+  std::shared_ptr<fence> current;
+  // A retired stream cannot have outstanding references to user storage.
+  std::shared_ptr<std::atomic<bool>> retired =
+      std::make_shared<std::atomic<bool>>(false);
+  bool needs_recovery = false;
+  address operand(const void *p, size_t bytes) const {
+    return resolve(*owner, p, bytes, current);
+  }
   // Interop callbacks may query or wait on their own queue. The inherited
   // mutex protects only the free event list, including returns on other
   // threads.
   std::recursive_mutex submission_mutex;
+  std::shared_future<void> host_tail;
+  std::thread::id host_thread;
+
+  // Order subsequent device commands after a host task without holding the
+  // submission lock across user code. The callback can query its own queue.
+  auto lock_ready() {
+    std::unique_lock lock(submission_mutex);
+    while (host_thread != std::this_thread::get_id() && host_tail.valid() &&
+           host_tail.wait_for(std::chrono::seconds(0)) !=
+               std::future_status::ready) {
+      auto pending = host_tail;
+      lock.unlock();
+      pending.wait();
+      lock.lock();
+    }
+    return lock;
+  }
+
+  template <class Fn>
+  static sycl::event host_task(std::shared_ptr<stream> s,
+                               const std::vector<sycl::event> &deps, Fn fn) {
+    std::promise<void> done;
+    auto future = done.get_future().share();
+    auto result = sycl::event::paras_async(future, deps);
+    std::lock_guard lock(s->submission_mutex);
+    auto previous = s->host_tail;
+    std::thread worker([s, previous, state = result.paras_state(),
+                        fn = std::move(fn), done = std::move(done)]() mutable {
+      if (previous.valid())
+        previous.wait();
+      try {
+        sycl::event::wait(state->deps);
+        {
+          std::lock_guard lock(s->submission_mutex);
+          s->host_thread = std::this_thread::get_id();
+          s->sync();
+        }
+        state->prof_start.store(sycl::event::paras_now_ns());
+        fn(*s);
+      } catch (...) {
+        state->error = std::current_exception();
+      }
+      {
+        std::lock_guard lock(s->submission_mutex);
+        // Include native work enqueued by an interop callback in its event.
+        try {
+          s->sync();
+        } catch (...) {
+          if (!state->error)
+            state->error = std::current_exception();
+        }
+        s->host_thread = {};
+      }
+      state->prof_end.store(sycl::event::paras_now_ns());
+      done.set_value();
+    });
+    s->host_tail = future;
+    worker.detach();
+    return result;
+  }
   static constexpr size_t event_capacity = 64;
   std::map<std::string, std::shared_ptr<recipe>> recipes;
+  uint64_t recipe_clock = 0;
   struct buffer {
     uint64_t ptr = 0;
     size_t bytes = 0;
@@ -128,10 +222,26 @@ struct stream : sycl::detail::queue_gpu_state {
     return e;
   }
 
+  static std::shared_ptr<stream> create() {
+    return std::shared_ptr<stream>(new stream, [](stream *s) noexcept {
+      if (s->handle() && synStreamSynchronize(s->handle()) != synSuccess &&
+          synDeviceSynchronize(s->owner->id) != synSuccess) {
+        // No safe point to destroy in-flight recipes, scratch or the device.
+        // A persistent hardware failure requires process teardown.
+        std::fprintf(stderr,
+                     "ParaS Gaudi: cannot drain module %d on shutdown, "
+                     "retaining stream resources\n",
+                     s->owner->module);
+        return;
+      }
+      delete s;
+    });
+  }
+
   ~stream() {
     if (!handle())
       return;
-    synStreamSynchronize(handle());
+    retired->store(true);
     for (auto e : free_events)
       synEventDestroy(static_cast<synEventHandle>(e));
     recipes.clear();
@@ -144,7 +254,9 @@ struct stream : sycl::detail::queue_gpu_state {
   }
 
   void sync() {
-    check(synStreamSynchronize(handle()), "synStreamSynchronize");
+    auto status = synStreamSynchronize(handle());
+    needs_recovery = status != synSuccess;
+    check(status, "synStreamSynchronize");
     note_completed(submitted.load());
   }
 
@@ -158,9 +270,10 @@ struct stream : sycl::detail::queue_gpu_state {
         check(synDeviceFree(owner->id, b.ptr, 0), "synDeviceFree(scratch)");
         b = {};
       }
-      check(synDeviceMalloc(owner->id, bytes, 0, 0, &b.ptr),
+      uint64_t ptr{};
+      check(synDeviceMalloc(owner->id, bytes, 0, 0, &ptr),
             "synDeviceMalloc(scratch)");
-      b.bytes = bytes;
+      b = {ptr, bytes};
     }
     return b.ptr;
   }
@@ -174,7 +287,9 @@ struct stream : sycl::detail::queue_gpu_state {
       if (!gpu || gpu->native_device != s->native_device)
         dep.wait();
     }
-    std::lock_guard lock(s->submission_mutex);
+    auto lock = s->lock_ready();
+    if (s->needs_recovery)
+      s->sync();
     for (const auto &dep : deps) {
       auto d = dep.paras_state();
       if (d->gpu && d->gpu != s && d->gpu->native_device == s->native_device)
@@ -184,15 +299,29 @@ struct stream : sycl::detail::queue_gpu_state {
               "synStreamWaitEvent");
     }
     sycl::event result;
-    auto native = s->take_event();
+    auto use = std::make_shared<fence>();
+    use->owner = s->owner;
+    use->queue = s;
+    use->retired = s->retired;
+    use->native = s->take_event();
+    auto previous = std::exchange(s->current, use);
     try {
       fn(*s);
-      check(synEventRecord(native, s->handle()), "synEventRecord");
+      check(synEventRecord(use->native, s->handle()), "synEventRecord");
     } catch (...) {
-      synEventDestroy(native);
+      // Work may already have reached Synapse. An unrecorded event cannot
+      // establish completion. Preserve the original error and fence recovery.
+      s->current = previous;
+      s->needs_recovery = synStreamSynchronize(s->handle()) != synSuccess;
+      use->state =
+          s->needs_recovery ? fence::phase::uncertain : fence::phase::drained;
       throw;
     }
-    result.paras_attach_gpu(s, ++s->submitted, native);
+    s->current = previous;
+    use->sequence = ++s->submitted;
+    use->state = fence::phase::recorded;
+    result.paras_state()->native_owner = use;
+    result.paras_attach_gpu(s, use->sequence, use->native);
     return result;
   }
 
@@ -217,8 +346,9 @@ struct stream : sycl::detail::queue_gpu_state {
         bounce = nullptr;
         bounce_bytes = 0;
       }
-      check(synHostMalloc(owner->id, bytes, 0, &bounce),
-            "synHostMalloc(staging)");
+      void *ptr{};
+      check(synHostMalloc(owner->id, bytes, 0, &ptr), "synHostMalloc(staging)");
+      bounce = ptr;
       bounce_bytes = bytes;
     }
     if (upload)
@@ -237,7 +367,7 @@ struct stream : sycl::detail::queue_gpu_state {
     static_assert(std::is_trivially_copyable_v<T>);
     if (!count)
       return;
-    auto dst = resolve(*owner, ptr, checked_mul(count, sizeof(T)));
+    auto dst = operand(ptr, checked_mul(count, sizeof(T)));
     if (!dst.device) {
       sync();
       std::fill_n(static_cast<T *>(ptr), count, value);

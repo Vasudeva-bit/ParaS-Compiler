@@ -38,14 +38,20 @@
 namespace sycl {
 namespace detail {
 
+#if PARAS_GAUDI_BACKEND
+using usm_record = paras_gaudi::detail::usm_record;
+inline std::mutex &usm_mutex() {
+  return paras_gaudi::detail::registry_v1().usm_mutex;
+}
+inline auto &usm_records() {
+  return paras_gaudi::detail::registry_v1().records;
+}
+#else
 struct usm_record {
   void *base;
   std::size_t bytes;
   usm::alloc kind;
   device dev;
-#if PARAS_GAUDI_BACKEND
-  std::shared_ptr<paras_gaudi::detail::allocation> gaudi{};
-#endif
 };
 
 inline std::mutex &usm_mutex() {
@@ -57,6 +63,7 @@ inline std::map<std::uintptr_t, usm_record> &usm_records() {
   static auto *r = new std::map<std::uintptr_t, usm_record>;
   return *r;
 }
+#endif
 
 inline bool usm_find(const void *ptr, std::uintptr_t &start, usm_record &rec) {
   if (ptr == nullptr)
@@ -174,6 +181,36 @@ inline void *usm_raw_alloc(usm::alloc kind, std::size_t bytes,
 inline bool usm_raw_free(void *ptr) {
   if (ptr == nullptr)
     return true;
+#if PARAS_GAUDI_BACKEND
+  {
+    std::unique_lock lock(usm_mutex());
+    auto &records = usm_records();
+    auto it = records.find(reinterpret_cast<uintptr_t>(ptr));
+    if (it == records.end())
+      return false;
+    if (auto storage = it->second.gaudi) {
+      if (storage->releasing)
+        throw std::logic_error("Concurrent Gaudi USM free");
+      storage->releasing = true;
+      // Keep the address registered through failures. No registry lock is
+      // held while waiting on other queues. A failed free can be retried.
+      lock.unlock();
+      try {
+        storage->wait();
+        lock.lock();
+        paras_gaudi::detail::check(storage->release(), "Gaudi USM free");
+        records.erase(it);
+      } catch (...) {
+        if (!lock.owns_lock())
+          lock.lock();
+        storage->quarantined = true;
+        storage->releasing = false;
+        throw;
+      }
+      return true;
+    }
+  }
+#endif
   // Extract without default-constructing a device (which probes hardware).
   auto node = [ptr] {
     std::lock_guard<std::mutex> lock(usm_mutex());
@@ -182,13 +219,6 @@ inline bool usm_raw_free(void *ptr) {
   if (node.empty())
     return false;
   auto &rec = node.mapped();
-#if PARAS_GAUDI_BACKEND
-  if (rec.gaudi) {
-    paras_gaudi::detail::check(synDeviceSynchronize(rec.gaudi->owner->id),
-                               "synDeviceSynchronize before free");
-    return true;
-  }
-#endif
   usm_backend_free(rec.base, rec.kind, rec.dev);
   return true;
 }

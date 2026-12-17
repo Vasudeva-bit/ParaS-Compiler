@@ -43,6 +43,7 @@ message(STATUS "Configuring pruntime systems ...")
 
 add_library(DeviceDiscoveryModule SHARED
 	pruntime_system/device.cpp
+	pruntime_system/gaudi_registry.cpp
 	pruntime_system/gpu_detection.cpp
 )
 

@@ -456,6 +456,12 @@ public:
   }
   void paras_attach_reporter(event &e) const {
     auto h = async_ ? async_ : ctx_.paras_async_handler();
+#if PARAS_GAUDI_BACKEND
+    if (!h)
+      e.paras_set_reporter([](std::vector<std::exception_ptr> errs) {
+        std::rethrow_exception(errs.front());
+      });
+#endif
     if (h)
       e.paras_set_reporter([h](std::vector<std::exception_ptr> errs) {
         (*h)(exception_list(std::move(errs)));
@@ -522,7 +528,7 @@ private:
   std::shared_ptr<const void> identity_ = std::make_shared<int>(0);
   std::shared_ptr<detail::queue_gpu_state> gpu_state_ =
 #if PARAS_GAUDI_BACKEND
-      std::make_shared<paras_gaudi::detail::stream>();
+      paras_gaudi::detail::stream::create();
 #else
       std::make_shared<detail::queue_gpu_state>();
 #endif
@@ -590,12 +596,22 @@ inline void sycl::queue::throw_async_exceptns() const {
 #if PARAS_GAUDI_BACKEND
 inline void sycl::queue::wait() const {
   auto &s = static_cast<paras_gaudi::detail::stream &>(*gpu_state_);
-  std::lock_guard lock(s.submission_mutex);
+  auto lock = s.lock_ready();
   if (s.handle())
     s.sync();
+  if (s.host_thread == std::this_thread::get_id())
+    return;
+  lock.unlock();
+  paras_wait_pending();
 }
 inline void sycl::queue::wait_and_throw() const {
   wait();
+  auto &s = static_cast<paras_gaudi::detail::stream &>(*gpu_state_);
+  {
+    std::lock_guard lock(s.submission_mutex);
+    if (s.host_thread == std::this_thread::get_id())
+      return;
+  }
   pending_report_all();
 }
 #elif !PARAS_GPU_BACKEND
