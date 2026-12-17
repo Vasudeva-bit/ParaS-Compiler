@@ -207,3 +207,9 @@ The hardware path adds f16 and bf16 cast and addition tests. Profile repeated
 launches after warm-up for graph compilation, DMA traffic and stream overlap.
 Validate the full Python extension, process shutdown and CLAP dispatch on
 the target system after integrating the companion projects.
+
+## Engineering review and future work
+
+- [Production-readiness audit and prioritized non-IR improvements](GAUDI_AUDIT.md)
+- [ParaS team notes, upstream reproductions and integration handoff](GAUDI_TEAM_NOTES.md)
+- [Proposed migration after ParaS IR](GAUDI_POST_IR.md)
