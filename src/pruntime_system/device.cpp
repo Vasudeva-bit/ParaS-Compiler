@@ -129,6 +129,8 @@ device::device(::paras_extension::device_ctor_tag, std::string name,
 }
 
 backend device::get_backend() const noexcept {
+  if (is_accelerator_ && vendor_ == "Intel Gaudi")
+    return backend::gaudi;
   if (is_gpu_) {
     if (vendor_ == "NVIDIA")
       return backend::cuda;
@@ -142,6 +144,8 @@ bool device::is_gpu() const noexcept { return is_gpu_; }
 bool device::is_accelerator() const noexcept { return is_accelerator_; }
 platform device::get_platform() const {
   switch (get_backend()) {
+  case backend::gaudi:
+    return platform("gaudi");
   case backend::cuda:
     return platform("cuda");
   case backend::hip:
@@ -170,6 +174,12 @@ enumerate_physical_devices(sycl::info::device_type type) {
     out.insert(out.end(), gpus.begin(), gpus.end());
   }
 
+  const char *bridge = std::getenv("PARAS_GAUDI_AS_GPU");
+  if (type == device_type::accelerator || type == device_type::all ||
+      (type == device_type::gpu && bridge && bridge[0] == '1')) {
+    auto cards = detect_gaudi2_accelerators();
+    out.insert(out.end(), cards.begin(), cards.end());
+  }
   return out;
 }
 

@@ -48,6 +48,17 @@ enum class aspect : std::uint32_t {
   usm_system_allocations
 };
 
+#if PARASDEVICE == 3
+template <aspect Aspect>
+struct any_device_has
+    : std::bool_constant<Aspect == aspect::accelerator ||
+                         Aspect == aspect::fp16 ||
+                         Aspect == aspect::queue_profiling ||
+                         Aspect == aspect::usm_device_allocations ||
+                         Aspect == aspect::usm_host_allocations ||
+                         Aspect == aspect::usm_shared_allocations> {};
+template <aspect Aspect> struct all_devices_have : any_device_has<Aspect> {};
+#else
 template <aspect Aspect>
 struct any_device_has
     : std::bool_constant<Aspect == aspect::cpu || Aspect == aspect::gpu ||
@@ -57,8 +68,6 @@ struct any_device_has
                          Aspect == aspect::usm_device_allocations ||
                          Aspect == aspect::usm_host_allocations ||
                          Aspect == aspect::usm_shared_allocations> {};
-template <aspect Aspect>
-inline constexpr bool any_device_has_v = any_device_has<Aspect>::value;
 
 template <aspect Aspect>
 struct all_devices_have
@@ -66,6 +75,9 @@ struct all_devices_have
                          Aspect == aspect::usm_device_allocations ||
                          Aspect == aspect::usm_host_allocations ||
                          Aspect == aspect::usm_shared_allocations> {};
+#endif
+template <aspect Aspect>
+inline constexpr bool any_device_has_v = any_device_has<Aspect>::value;
 template <aspect Aspect>
 inline constexpr bool all_devices_have_v = all_devices_have<Aspect>::value;
 

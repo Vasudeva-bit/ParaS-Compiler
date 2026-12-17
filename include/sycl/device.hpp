@@ -42,7 +42,9 @@ struct device_ctor_tag {};
 struct host_device_tag {};
 
 inline const char *build_platform_name() noexcept {
-#if defined(PARASDEVICE) && PARASDEVICE == 2
+#if defined(PARASDEVICE) && PARASDEVICE == 3
+  return "gaudi";
+#elif defined(PARASDEVICE) && PARASDEVICE == 2
   return "hip";
 #elif defined(PARASDEVICE) && PARASDEVICE == 1
   return "cuda";
@@ -481,6 +483,8 @@ public:
       return is_cpu_;
     case aspect::gpu:
       return is_gpu_;
+    case aspect::accelerator:
+      return is_accelerator_;
     case aspect::fp16:
       return have_fp16_;
     case aspect::queue_profiling:
@@ -491,6 +495,7 @@ public:
     case aspect::online_linker:
       return false;
     case aspect::atomic64:
+      return !is_accelerator_;
     case aspect::usm_device_allocations:
     case aspect::usm_host_allocations:
     case aspect::usm_shared_allocations:
@@ -630,6 +635,15 @@ inline std::vector<device> device::get_devices(info::device_type type) {
 } // namespace sycl
 namespace paras_extension {
 inline sycl::device default_device() {
+#if PARASDEVICE == 3
+  // Avoid probing host and GPU tools on each USM lookup.
+  static const auto *cards = new std::vector<sycl::device>(
+      sycl::device::get_devices(sycl::info::device_type::accelerator));
+  if (cards->empty())
+    throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
+                          "No Gaudi 2 module found. Check hl-smi and device access.");
+  return cards->front();
+#else
   const auto devs = sycl::device::get_devices(sycl::info::device_type::all);
   for (const auto &d : devs) {
 #if defined(PARASDEVICE) && PARASDEVICE
@@ -641,6 +655,7 @@ inline sycl::device default_device() {
 #endif
   }
   return devs.empty() ? sycl::device(host_device_tag{}) : devs.front();
+#endif
 }
 } // namespace paras_extension
 namespace sycl {
@@ -648,7 +663,7 @@ namespace sycl {
 inline device::device() : device(::paras_extension::default_device()) {}
 
 inline std::vector<platform> platform::get_platforms() {
-  bool has[3] = {false, false, false};
+  bool has[4] = {};
   for (const auto &d : device::get_devices(info::device_type::all)) {
     switch (d.get_backend()) {
     case backend::cuda:
@@ -657,14 +672,17 @@ inline std::vector<platform> platform::get_platforms() {
     case backend::hip:
       has[1] = true;
       break;
+    case backend::gaudi:
+      has[3] = true;
+      break;
     default:
       has[2] = true;
       break;
     }
   }
-  static const char *const names[3] = {"cuda", "hip", "host"};
+  static const char *const names[] = {"cuda", "hip", "host", "gaudi"};
   std::vector<platform> platforms;
-  for (int i = 0; i < 3; ++i)
+  for (int i = 0; i < 4; ++i)
     if (has[i])
       platforms.emplace_back(names[i]);
   if (platforms.empty())

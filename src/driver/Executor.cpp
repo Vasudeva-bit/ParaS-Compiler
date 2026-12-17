@@ -123,7 +123,7 @@ int executor(std::vector<std::string> command,
   std::string program_name = base_compiler();
   command.insert(command.begin(), program_name);
 
-  if (!bkend_target[0].empty()) {
+  if (bkend_target[0] == "cuda" || bkend_target[0] == "hip") {
     std::string back_end = "";
     std::string tar_arch = "";
     back_end = bkend_target[0];

@@ -28,6 +28,7 @@ namespace paras_extension {
 std::vector<sycl::device> detect_nvidia_gpus();
 std::vector<sycl::device> detect_amd_gpus();
 std::vector<sycl::device> detect_all_gpus();
+std::vector<sycl::device> detect_gaudi2_accelerators();
 } // namespace paras_extension
 
 #endif

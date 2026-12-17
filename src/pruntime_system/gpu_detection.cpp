@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -494,6 +495,43 @@ std::vector<sycl::device> detect_amd_gpus() {
 #endif
 
   return out;
+}
+
+// Module IDs are stable even when PCI order differs from hl-smi indices
+// or a container sees only a subset of cards.
+std::vector<sycl::device> detect_gaudi2_accelerators() {
+  static const auto *cards = [] {
+    auto *out = new std::vector<sycl::device>();
+#ifdef __linux__
+    std::vector<std::string> rows;
+    run_cmd_lines_cached(
+        "hl-smi -Q name,module_id --format=csv,noheader,nounits 2>/dev/null",
+        rows);
+    for (const auto &row : rows) {
+      const auto comma = row.rfind(',');
+      if (comma == std::string::npos)
+        continue;
+      const auto name = to_lower(row.substr(0, comma));
+      if (name.find("gaudi 2") == std::string::npos &&
+          name.find("gaudi2") == std::string::npos &&
+          name.find("hl-225") == std::string::npos)
+        continue;
+      auto id = row.substr(comma + 1);
+      trim_inplace(id);
+      int module = -1;
+      const auto end = id.data() + id.size();
+      const auto result = std::from_chars(id.data(), end, module);
+      if (result.ec != std::errc{} || result.ptr != end || module < 0)
+        continue;
+      out->emplace_back(device_ctor_tag{}, "Intel Gaudi 2", "Intel Gaudi",
+                        "unknown", "SynapseAI", 24, 1024, 96ULL << 30,
+                        sycl::info::local_mem_type::local, false, false, true,
+                        module, true, false, true);
+    }
+#endif
+    return out;
+  }();
+  return *cards;
 }
 
 std::vector<sycl::device> detect_all_gpus() {

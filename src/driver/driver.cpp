@@ -484,8 +484,8 @@ std::vector<std::vector<std::string>> parseCommandLineArgs(int argc,
         std::string backend = value.substr(0, pos);
         std::string arch = value.substr(pos + 1);
 
-        if (backend != "cuda" && backend != "hip") {
-          std::cerr << "Error: backend must be 'cuda' or 'hip', got '"
+        if (backend != "cuda" && backend != "hip" && backend != "gaudi") {
+          std::cerr << "Error: backend must be 'cuda', 'hip' or 'gaudi', got '"
                     << backend << "'\n";
           exit(1);
         }
@@ -493,9 +493,18 @@ std::vector<std::vector<std::string>> parseCommandLineArgs(int argc,
           std::cerr << "Error: architecture part cannot be empty\n";
           exit(1);
         }
-        args.push_back(backend == "hip" ? "-DPARASDEVICE=2"
-                                        : "-DPARASDEVICE=1");
-        args.push_back("-DPARAS_OFFLOAD_ARCH=\"" + arch + "\"");
+        if (backend == "gaudi") {
+          if (arch != "gaudi2") {
+            std::cerr << "Error: expected -parasdevice gaudi:gaudi2\n";
+            exit(1);
+          }
+          args.push_back("-DPARASDEVICE=3");
+          args.push_back("-DPARAS_GAUDI_BACKEND=1");
+        } else {
+          args.push_back(backend == "hip" ? "-DPARASDEVICE=2"
+                                          : "-DPARASDEVICE=1");
+          args.push_back("-DPARAS_OFFLOAD_ARCH=\"" + arch + "\"");
+        }
         bkend_target[0] = backend;
         bkend_target[1] = arch;
         args.erase(args.begin() + i, args.begin() + i + 2);
@@ -598,7 +607,9 @@ std::vector<std::vector<std::string>> parseCommandLineArgs(int argc,
     row0.push_back(sourceDir);
   }
 
-  if (found) {
+  if (bkend_target[0] == "gaudi") {
+    row0.push_back("-DPARAS_GAUDI_PREPARSE=1");
+  } else if (found) {
     row0.push_back("-x");
     row0.push_back(bkend_target[0]);
     row0.push_back("--offload-arch=" + bkend_target[1]);
@@ -729,7 +740,8 @@ int main(int argc, const char **argv) {
   clang::tooling::ClangTool tool(options.getCompilations(),
                                  options.getSourcePathList());
 
-  const bool gpuBackend = !compilerFlags[3][0].empty();
+  const bool gpuBackend = compilerFlags[3][0] == "cuda" ||
+                          compilerFlags[3][0] == "hip";
   clang::IgnoringDiagConsumer ignorePreparseDiags;
   if (gpuBackend && !std::getenv("PARAS_SHOW_PREPARSE_DIAGS"))
     tool.setDiagnosticConsumer(&ignorePreparseDiags);

@@ -52,7 +52,8 @@ ParaSConsumer::ParaSConsumer(clang::Rewriter &r,
              (backend_target[0] == "cuda" || backend_target[0] == "hip");
 
   const char *noQueueRewrite = std::getenv("PARAS_NO_QUEUE_REWRITE");
-  const bool rewriteQueues = !(noQueueRewrite && noQueueRewrite[0] == '1');
+  const bool rewriteQueues = backend_target[0] != "gaudi" &&
+                             !(noQueueRewrite && noQueueRewrite[0] == '1');
   if (rewriteQueues) {
     matchers.addMatcher(
         clang::ast_matchers::traverse(

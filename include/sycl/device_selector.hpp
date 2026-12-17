@@ -55,6 +55,9 @@ inline constexpr auto accelerator_selector_v = device_selector{
 
 inline constexpr auto default_selector_v =
     device_selector{[](const device &dev) -> int {
+#if PARASDEVICE == 3
+      return dev.get_backend() == backend::gaudi ? 3 : -1;
+#else
 #if defined(PARASDEVICE) && PARASDEVICE
       return dev.is_gpu()   ? 3
              : dev.is_cpu() ? 2
@@ -64,6 +67,7 @@ inline constexpr auto default_selector_v =
 #endif
              : dev.is_accelerator() ? 1
                                     : -1;
+#endif
     }};
 
 inline auto aspect_selector(const std::vector<aspect> &aspectList,

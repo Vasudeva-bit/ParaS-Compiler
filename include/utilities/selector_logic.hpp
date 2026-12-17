@@ -68,6 +68,10 @@ inline sycl::device select_device_with_selector(const SelectorV &selector_v) {
   sycl::device *best = nullptr;
 
   for (auto &dev : candidates) {
+#if PARASDEVICE == 3
+    if (dev.get_backend() != sycl::backend::gaudi)
+      continue;
+#endif
     int score = selector_v(dev);
     if (score > best_score || (has_flag && score == best_score && best &&
                                !best->is_gpu() && dev.is_gpu())) {
@@ -76,6 +80,7 @@ inline sycl::device select_device_with_selector(const SelectorV &selector_v) {
     }
   }
 
+#if PARASDEVICE != 3
   if constexpr (std::is_same_v<std::decay_t<SelectorV>,
                                std::decay_t<decltype(sycl::cpu_selector_v)>>) {
     if constexpr (has_flag) {
@@ -99,6 +104,7 @@ inline sycl::device select_device_with_selector(const SelectorV &selector_v) {
     return *best;
   }
 
+#endif
   if (!best || best_score < 0)
     throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
                           "no device satisfies the selector");
@@ -106,7 +112,9 @@ inline sycl::device select_device_with_selector(const SelectorV &selector_v) {
 }
 
 inline sycl::device select_device_no_selector() {
-#if PARASDEVICE
+#if PARASDEVICE == 3
+  return sycl::device{};
+#elif PARASDEVICE
   auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
   if (gpus.empty()) {
     return sycl::device(device_ctor_tag{}, "No GPU present", "", "", "", 0, 0,
