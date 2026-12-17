@@ -1,0 +1,209 @@
+# Intel Gaudi 2 in ParaS v0.5
+
+This experimental Linux target runs a subset of USM-based SYCL programs on
+Intel Gaudi 2 (HL-225). The compiler recognizes standard operations and emits
+C++ calls to a SynapseAI runtime. Synapse compiles graphs for TPC and MME.
+There is no ParaS IR, custom TPC kernel compiler, or general SYCL device code
+generator in this target.
+
+## Build and select a card
+
+Build and install ParaS as usual with LLVM 21. Use C++20 for applications.
+The target SDK is SynapseAI 1.22.1. Provide both `synapse_api.h` and
+`perf_lib_layer_params.h` on the include path. Use the same target and
+fallback settings for every translation unit in an executable or extension.
+
+```bash
+hl-smi -Q name,module_id --format=csv,noheader,nounits
+export GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so
+parascc -parasdevice gaudi:gaudi2 -std=c++20 -I/usr/include/habanalabs \
+  tests/gaudi/smoke.cpp -L/usr/lib/habanalabs \
+  -Wl,-rpath,/usr/lib/habanalabs -lSynapse -o gaudi-smoke
+GAUDI_TEST_MODULE=0 ./gaudi-smoke
+```
+
+Choose a module ID from the first command. The test variable only filters
+the smoke test. Applications select a device directly.
+
+```cpp
+#include <sycl/sycl.hpp>
+
+auto cards = sycl::device::get_devices(sycl::info::device_type::accelerator);
+sycl::queue q(cards.at(0), sycl::property_list{sycl::property::queue::in_order{}});
+```
+
+A default queue or `sycl::accelerator_selector_v` selects the first visible
+Gaudi 2. `device::get_native_id()` is the module ID from `hl-smi`. It can
+differ from the vector index and the acquired `synDeviceId`. Acquisition is
+lazy and uses `synDeviceAcquireByModuleId`. The runtime shares a card across
+its queues and allocations. Cross-module USM operations are rejected. Use
+separate processes per module if the installed runtime limits acquisition.
+
+Set `PARAS_GAUDI_AS_GPU=1` for legacy code that enumerates
+`device_type::gpu`. Returned devices still report `is_accelerator()` and
+`backend::gaudi`. Prefer the accelerator query for new code. Keep
+`PARAS_SHOW_ALL_DEVICES` unset during normal execution. Visibility of other
+platforms does not enable mixed-backend submissions.
+
+## Memory and ordering
+
+| Storage | Behavior |
+|---|---|
+| `malloc_device` and `aligned_alloc_device` | Persistent HBM. Kernels bind native addresses directly. CPU dereference is invalid. |
+| `malloc_host` | DMA-pinned host storage. Use it for asynchronous copies. |
+| `malloc_shared` | Pinned host storage with explicit, stream-ordered staging. Each kernel uploads its inputs and downloads its outputs. Wait before CPU access. |
+| Ordinary host pointers | A reusable pinned bounce buffer makes transfers blocking. Host-to-host operations also wait for stream order. |
+
+Gaudi 2 provides no fault-based shared memory. Use device allocations for
+chains of operations that should remain in HBM. Each device allocation
+reserves an inaccessible Linux virtual address range so identical native
+addresses on different cards cannot collide in the USM registry. It consumes
+address space without allocating a host copy. Pointer arithmetic within the
+allocation is translated to byte offsets for DMA, kernels and interop.
+
+```cpp
+void scaled_relu(sycl::queue &q, const float *x, const float *y,
+                 float *out, size_t n, float alpha) {
+  auto a = sycl::malloc_device<float>(n, q);
+  auto b = sycl::malloc_device<float>(n, q);
+  auto c = sycl::malloc_device<float>(n, q);
+  auto left = q.copy(x, a, n);
+  auto right = q.copy(y, b, n);
+  auto sum = q.submit([&](sycl::handler &h) {
+    h.depends_on(left);
+    h.depends_on(right);
+    h.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+      c[i] = a[i] + alpha * b[i];
+    });
+  });
+  auto active = q.parallel_for(n, sum, [=](sycl::id<1> i) {
+    c[i] = sycl::max(c[i], 0.f);
+  });
+  q.copy(c, out, n, active).wait_and_throw();
+  sycl::free(a, q);
+  sycl::free(b, q);
+  sycl::free(c, q);
+}
+```
+
+Queue copies share a stream. Submissions on one stream are serialized even
+without the in-order property. Independent queues have separate streams.
+Same-module dependencies use native stream waits. Foreign dependencies use a
+host wait. Keep buffers alive through completion. Free synchronizes the owning
+device, so reuse allocations in hot loops. The USM registry lives for the
+process lifetime to support late frees from extension destructors.
+
+Each stream retains up to 128 recipes keyed by GUID, types, shapes and
+parameters, including the exact alpha bits. Strides follow from the
+contiguous shape. Each recipe retains its tensor IDs and workspace size.
+Workspace, temporary outputs for in-place operations, staging buffers and
+native events are reused. Growing a live scratch buffer or clearing a full
+cache synchronizes the stream. Queue profiling uses host timestamps.
+
+## Supported operations
+
+The driver replaces only the kernel lambda in recognized `queue::parallel_for`
+and `handler::parallel_for` calls. This preserves captures, range evaluation,
+command-group setup and dependencies, including with `PARAS_NO_QUEUE_REWRITE=1`.
+Memory shortcuts use the queue runtime directly. Use `--otf` to inspect
+the generated C++.
+
+- Pointwise assignments use a common linear index. Use `id<1>`, `size_t`,
+  `item<D>::get_linear_id()`, or contiguous row-major expressions such as
+  `i[0] * width + i[1]`. The captured width must match the range. Named
+  pointers, pointer members and invariant pointer offsets are supported.
+- Binary expressions include addition, subtraction, multiplication, division,
+  min, max, fmin and fmax. Scaled add and subtract take a work-item-independent
+  float multiplier. Unary forms include negation, absolute value, sqrt, exp,
+  tanh, casts and ReLU. Use the explicit API for GELU and sigmoid.
+- Scalar SYCL reductions accept plus, minimum and maximum with a direct
+  input element and a reducer reference. Existing output values participate
+  unless initialization to the identity was requested.
+- A canonical two-dimensional float accumulation loop lowers to GEMM.
+  See [smoke.cpp](../tests/gaudi/smoke.cpp) for the exact form. Use the
+  explicit API for different loop structures, batched products and biases.
+
+The following functions in `paras_gaudi` return `sycl::event`. All accept
+an optional final vector of dependencies. Shapes use row-major order and
+rank 1 through 4. Storage types are `float`, `sycl::half`, `_Float16` and
+`paras_gaudi::bfloat16`. Availability and numerical precision depend on
+the installed kernel library and device. Validate tolerances for your model.
+
+| Example call | Meaning |
+|---|---|
+| `binary(q, op::add, {m,n}, x, y, out, alpha)` | Elementwise x + alpha × y |
+| `unary(q, op::gelu, {m,n}, x, out)` | GELU with approximation disabled |
+| `unary(q, op::cast, {m,n}, x, out)` | Convert to the output storage type |
+| `reduce(q, op::mean, {m,n}, 2, x, out)` | Reduce columns, retaining shape {m,1}. Bit i selects axis i. Other kinds are sum, reduce_min and reduce_max. |
+| `gemm(q, {m,n}, k, a, b, out)` | Multiply {m,k} by {k,n}. Pass true after out for transposed B. |
+| `gemm(q, {batch,m,n}, k, a, b, out)` | Batched GEMM with matching leading dimensions on both operands |
+| `linear(q, m, k, n, x, weights, out, bias)` | Multiply by transposed {n,k} weights and add optional {n} bias |
+| `addmm(q, m, k, n, bias, a, b, out, alpha, beta)` | alpha × AB + beta × bias. Pass true after beta for vector bias. |
+
+Unsupported kernels fail compilation by default. For bring-up,
+`-DPARAS_GAUDI_HOST_FALLBACK` runs unrecognized range, nd-range and
+single-task closures synchronously on the CPU after dependencies complete.
+It refuses execution while any Gaudi device USM is live, since a closure can
+hide HBM pointers. Use host-accessible storage in this mode. Unsupported
+reductions, buffers and accessors are outside this fallback. Graph compilation
+and launch errors are reported to the caller. A PerfLib warning at startup
+means the runtime could not confirm that `libtpc_kernels.so` loaded. Set
+`GC_KERNEL_PATH` before the first Synapse call.
+
+## Library integration
+
+Use `q.parasSYCL_enqueue_custom_operation` to enqueue native work in stream
+order. The returned event covers work submitted to that stream by the
+callback. A `handler::host_task` waits for earlier work before invoking the
+callback synchronously.
+
+```cpp
+constexpr auto backend = sycl::backend::gaudi;
+auto done = q.parasSYCL_enqueue_custom_operation([&](sycl::interop_handle ih) {
+  auto stream = ih.get_native_queue<backend>();
+  auto device = ih.get_native_device<backend>();
+  auto address = ih.get_native_mem<backend>(device_ptr);
+  // Enqueue the library call on stream using device and address.
+});
+```
+
+The handles are borrowed. Use `get_native_mem` only for device USM.
+`sycl::get_native<sycl::backend::gaudi>(q)` also exposes the stream.
+Requesting the native device directly via `sycl::get_native` keeps the
+acquired module alive for the process lifetime.
+
+For Torch-ParaS, build the extension with the Gaudi target and SDK flags.
+Use accelerator discovery or the compatibility variable. Its shared
+allocator incurs transfers at each kernel. For resident tensors, route
+supported dispatches to the explicit operations, switch their storage to
+device USM and stage unsupported CPU paths explicitly. Generic functors
+inside framework headers cannot be assumed to match the compiler patterns.
+CLAP can call the GEMM API or use the native callback above. Neither
+companion project is modified by this backend.
+
+## Verification
+
+Run from the repository root with the installed `parascc` on PATH. Override
+`PARASCC`, `CXX`, `SYNAPSE_INCLUDE` and `SYNAPSE_LIB` for other installations.
+
+```bash
+tests/gaudi/run.sh
+tests/gaudi/run.sh sanitize
+GAUDI_TEST_MODULE=0 tests/gaudi/run.sh hardware
+tests/gaudi/run.sh hardware
+```
+
+The first two modes require SDK headers only. They use two simulated module
+IDs and an eager CPU test double. They check compiler output, rejection and
+fallback, event calls, memory bounds, operation results, cache reuse,
+absence of host transfers on repeated device operations, and late frees in
+a multi-translation-unit shared library. The sanitizer mode adds ASan and
+UBSan. The mock cannot validate asynchronous timing or SDK kernel support.
+
+The hardware mode links `-lSynapse` and defaults to all visible Gaudi 2
+modules. On hcn04, confirm the installed 1.22.1 headers and libraries,
+run each available module, then check concurrent acquisition where supported.
+The hardware path adds f16 and bf16 cast and addition tests. Profile repeated
+launches after warm-up for graph compilation, DMA traffic and stream overlap.
+Validate the full Python extension, process shutdown and CLAP dispatch on
+the target system after integrating the companion projects.

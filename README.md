@@ -43,9 +43,11 @@ ParaS is designed to provide a portable SYCL programming environment that allows
 | AMDGPU Driver | v6.16.6 or later (>= 6.16) |
 | ROCm Runtime | v7.2.2 or later (>= 7.2) |
 
-> **Note**
->
-> The current version of ParaS supports **CPUs**, **NVIDIA GPUs** and **AMD GPUs**.
+### For Intel Gaudi 2 (experimental)
+
+The [Gaudi 2 backend](docs/GAUDI.md) targets Linux, C++20, and the SynapseAI
+1.22.1 SDK. Gaudi applications need the SDK headers, `libSynapse.so`,
+`libtpc_kernels.so`, and `hl-smi`. The compiler itself builds without the SDK.
 
 ---
 
@@ -112,6 +114,19 @@ parascc -parasdevice hip:gfxXYZ sample1.cpp <compiler_flags>
 > `parascc` accepts all compiler flags supported by **Clang/LLVM v21.1.0**.
 >
 > Replace `xy` in `sm_xy` with the compute architecture of your NVIDIA GPU (for example, `sm_80`), and `XYZ` in `gfxXYZ` with the architecture of your AMD GPU (for example, `gfx90a`).
+
+### For Intel Gaudi 2 compilation
+
+From the repository root, after installing ParaS and setting up the environment,
+build and run the [Gaudi smoke test](docs/GAUDI.md#verification).
+
+```bash
+export GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so
+parascc -parasdevice gaudi:gaudi2 -std=c++20 -I/usr/include/habanalabs \
+    tests/gaudi/smoke.cpp -L/usr/lib/habanalabs \
+    -Wl,-rpath,/usr/lib/habanalabs -lSynapse -o gaudi-smoke
+./gaudi-smoke
+```
 
 ---
 
