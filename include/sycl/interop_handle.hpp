@@ -22,6 +22,9 @@
 #define __PARAS_INTEROP_HANDLE_HPP__
 
 #include "device.hpp"
+#if PARAS_GAUDI_BACKEND
+#include "kem_gaudi/stream.hpp"
+#endif
 
 struct CUstream_st;
 
@@ -29,6 +32,26 @@ namespace sycl {
 
 class queue;
 class handler;
+
+#if PARAS_GAUDI_BACKEND
+template <> struct backend_return<backend::gaudi, device> {
+  using type = synDeviceId;
+};
+template <> struct backend_return<backend::gaudi, queue> {
+  using type = synStreamHandle;
+};
+template <>
+inline synDeviceId get_native<backend::gaudi, device>(const device &dev) {
+  // A borrowed native handle must remain valid even before a queue exists.
+  static auto *mutex = new std::mutex;
+  static auto *owners =
+      new std::map<int, std::shared_ptr<paras_gaudi::detail::card>>;
+  std::lock_guard lock(*mutex);
+  auto &owner = (*owners)[dev.get_native_id()];
+  owner = paras_gaudi::detail::acquire(dev);
+  return owner->id;
+}
+#endif
 
 class interop_handle {
 private:
@@ -44,12 +67,43 @@ public:
 
   backend get_backend() const noexcept { return backend_; }
 
+#if PARAS_GAUDI_BACKEND
+  void *get_native_queue() { return gaudi_stream().handle(); }
+  template <backend B> synDeviceId get_native_device() const {
+    static_assert(B == backend::gaudi);
+    return gaudi_stream().owner->id;
+  }
+  template <backend B> uint64_t get_native_mem(const void *ptr) const {
+    static_assert(B == backend::gaudi);
+    auto addr = paras_gaudi::detail::resolve(*gaudi_stream().owner, ptr, 1);
+    if (!addr.device)
+      throw std::invalid_argument("Expected Gaudi device USM");
+    return addr.value;
+  }
+
+private:
+  paras_gaudi::detail::stream &gaudi_stream() const {
+    if (backend_ != backend::gaudi)
+      throw std::invalid_argument("Expected Gaudi interop handle");
+    return *static_cast<paras_gaudi::detail::stream *>(backend_ptr_);
+  }
+
+public:
+#else
   void *get_native_queue();
+#endif
 
   template <backend Backend>
   backend_return_t<Backend, queue> get_native_queue() const;
 };
 
+#if PARAS_GAUDI_BACKEND
+template <>
+inline synStreamHandle
+interop_handle::get_native_queue<backend::gaudi>() const {
+  return gaudi_stream().handle();
+}
+#endif
 } // namespace sycl
 
 #endif

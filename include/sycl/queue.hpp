@@ -136,6 +136,13 @@ public:
   template <typename CGF> event submit(CGF cgf) {
     const std::uint64_t t_submit = event::paras_now_ns();
     event e;
+#if PARAS_GAUDI_BACKEND
+    // One native stream per queue identity orders all commands, including
+    // copies of this queue. Do not retain a chain of implicit event tails.
+    handler h(paras_gaudi_stream());
+    cgf(h);
+    e = h.paras_take_event();
+#else
     event prev;
     const bool ordered = paras_ordered();
     const bool has_prev = ordered && pending_->get_tail(prev);
@@ -163,6 +170,7 @@ public:
     }
     if (ordered && (!dev_.is_gpu() || e.paras_state()->done.valid()))
       pending_->set_tail(e);
+#endif
     if (props_.template has_property<property::queue::enable_profiling>())
       e.paras_start_profiling(t_submit);
     paras_attach_reporter(e);
@@ -191,8 +199,18 @@ public:
   }
   bool is_in_order() const { return props_.has_in_order(); }
 
+#if PARAS_GAUDI_BACKEND
+  std::shared_ptr<paras_gaudi::detail::stream> paras_gaudi_stream() const {
+    auto s = std::static_pointer_cast<paras_gaudi::detail::stream>(gpu_state_);
+    s->init(dev_);
+    return s;
+  }
+#endif
+
   backend get_backend() const {
-#if PARAS_HIP_BACKEND
+#if PARAS_GAUDI_BACKEND
+    return dev_.get_backend();
+#elif PARAS_HIP_BACKEND
     return dev_.is_gpu() ? backend::hip : backend::host;
 #else
     return dev_.is_gpu() ? backend::cuda : backend::host;
@@ -314,48 +332,104 @@ public:
   event memcpy(void *dest, const void *src, size_t numBytes);
 
   event memcpy(void *dest, const void *src, size_t numBytes, event dep) {
+#if PARAS_GAUDI_BACKEND
+    return submit([&](handler &h) {
+      h.depends_on(dep);
+      h.memcpy(dest, src, numBytes);
+    });
+#else
     dep.wait();
     return memcpy(dest, src, numBytes);
+#endif
   }
   event memcpy(void *dest, const void *src, size_t numBytes,
                const std::vector<event> &deps) {
+#if PARAS_GAUDI_BACKEND
+    return submit([&](handler &h) {
+      h.depends_on(deps);
+      h.memcpy(dest, src, numBytes);
+    });
+#else
     for (auto &e : deps)
       e.wait();
     return memcpy(dest, src, numBytes);
+#endif
   }
   event memset(void *ptr, int value, size_t numBytes, event dep) {
+#if PARAS_GAUDI_BACKEND
+    return submit([&](handler &h) {
+      h.depends_on(dep);
+      h.memset(ptr, value, numBytes);
+    });
+#else
     dep.wait();
     return memset(ptr, value, numBytes);
+#endif
   }
   event memset(void *ptr, int value, size_t numBytes,
                const std::vector<event> &deps) {
+#if PARAS_GAUDI_BACKEND
+    return submit([&](handler &h) {
+      h.depends_on(deps);
+      h.memset(ptr, value, numBytes);
+    });
+#else
     for (auto &e : deps)
       e.wait();
     return memset(ptr, value, numBytes);
+#endif
   }
   template <typename T>
   event copy(const T *src, T *dest, size_t count, event dep) {
+#if PARAS_GAUDI_BACKEND
+    return submit([&](handler &h) {
+      h.depends_on(dep);
+      h.copy(src, dest, count);
+    });
+#else
     dep.wait();
     return copy(src, dest, count);
+#endif
   }
   template <typename T>
   event copy(const T *src, T *dest, size_t count,
              const std::vector<event> &deps) {
+#if PARAS_GAUDI_BACKEND
+    return submit([&](handler &h) {
+      h.depends_on(deps);
+      h.copy(src, dest, count);
+    });
+#else
     for (auto &e : deps)
       e.wait();
     return copy(src, dest, count);
+#endif
   }
   template <typename T>
   event fill(void *ptr, const T &pattern, size_t count, event dep) {
+#if PARAS_GAUDI_BACKEND
+    return submit([&](handler &h) {
+      h.depends_on(dep);
+      h.fill(static_cast<T *>(ptr), pattern, count);
+    });
+#else
     dep.wait();
     return fill(ptr, pattern, count);
+#endif
   }
   template <typename T>
   event fill(void *ptr, const T &pattern, size_t count,
              const std::vector<event> &deps) {
+#if PARAS_GAUDI_BACKEND
+    return submit([&](handler &h) {
+      h.depends_on(deps);
+      h.fill(static_cast<T *>(ptr), pattern, count);
+    });
+#else
     for (auto &e : deps)
       e.wait();
     return fill(ptr, pattern, count);
+#endif
   }
 
   template <typename PropT> bool has_property() const noexcept {
@@ -447,7 +521,11 @@ public:
 private:
   std::shared_ptr<const void> identity_ = std::make_shared<int>(0);
   std::shared_ptr<detail::queue_gpu_state> gpu_state_ =
+#if PARAS_GAUDI_BACKEND
+      std::make_shared<paras_gaudi::detail::stream>();
+#else
       std::make_shared<detail::queue_gpu_state>();
+#endif
   std::shared_ptr<async_handler> async_;
   std::shared_ptr<detail::pending_events> pending_ =
       std::make_shared<detail::pending_events>();
@@ -509,7 +587,18 @@ inline void sycl::queue::throw_async_exceptns() const {
 
 } // namespace sycl
 
-#if !PARAS_GPU_BACKEND
+#if PARAS_GAUDI_BACKEND
+inline void sycl::queue::wait() const {
+  auto &s = static_cast<paras_gaudi::detail::stream &>(*gpu_state_);
+  std::lock_guard lock(s.submission_mutex);
+  if (s.handle())
+    s.sync();
+}
+inline void sycl::queue::wait_and_throw() const {
+  wait();
+  pending_report_all();
+}
+#elif !PARAS_GPU_BACKEND
 inline void sycl::queue::wait() const { paras_wait_pending(); }
 inline void sycl::queue::wait_and_throw() const { pending_report_all(); }
 #endif

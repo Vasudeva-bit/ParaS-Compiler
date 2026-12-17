@@ -88,6 +88,10 @@ PARAS_HD_REGION_OPEN
 #include "usm.hpp"
 #include "usm_alloc.hpp"
 
+#if PARAS_GAUDI_BACKEND
+#include "kem_gaudi/runtime.hpp"
+#endif
+
 #ifdef PARAS_HD_REGION_OWNER_SYCL_HPP
 PARAS_HD_REGION_CLOSE
 #undef PARAS_HD_REGION_OWNER_SYCL_HPP

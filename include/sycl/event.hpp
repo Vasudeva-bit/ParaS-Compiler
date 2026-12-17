@@ -149,7 +149,9 @@ public:
   const void *paras_identity() const { return m_state.get(); }
 
   backend get_backend() const noexcept {
-#if defined(PARASDEVICE) && PARASDEVICE == 2
+#if PARAS_GAUDI_BACKEND
+    return backend::gaudi;
+#elif defined(PARASDEVICE) && PARASDEVICE == 2
     return backend::hip;
 #elif defined(PARASDEVICE) && PARASDEVICE == 1
     return backend::cuda;

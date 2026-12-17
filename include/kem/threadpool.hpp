@@ -505,6 +505,7 @@ private:
 #include "threadpool_execute_nd_range_3D.hpp"
 #include "threadpool_spawn.hpp"
 
+#if !PARAS_GAUDI_BACKEND
 namespace sycl {
 
 inline void handler::paras_enqueue_dependencies() { wait_for_dependencies(); }
@@ -605,5 +606,6 @@ void sycl::handler::paras_internal_range(std::size_t n, Func f) {
 #endif
 
 using sycl::free;
+#endif // !PARAS_GAUDI_BACKEND
 
 #endif

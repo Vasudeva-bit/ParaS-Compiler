@@ -33,17 +33,17 @@ namespace sycl {
 template <typename T>
 T *malloc_shared(size_t n, const queue &q, const property_list &) {
   return static_cast<T *>(detail::usm_raw_alloc(
-      usm::alloc::shared, n * sizeof(T), alignof(T), q.get_device()));
+      usm::alloc::shared, detail::usm_bytes<T>(n), alignof(T), q.get_device()));
 }
 template <typename T>
 T *malloc_host(size_t n, const queue &q, const property_list &) {
-  return static_cast<T *>(detail::usm_raw_alloc(usm::alloc::host, n * sizeof(T),
-                                                alignof(T), q.get_device()));
+  return static_cast<T *>(detail::usm_raw_alloc(
+      usm::alloc::host, detail::usm_bytes<T>(n), alignof(T), q.get_device()));
 }
 template <typename T>
 T *malloc_device(size_t n, const queue &q, const property_list &) {
   return static_cast<T *>(detail::usm_raw_alloc(
-      usm::alloc::device, n * sizeof(T), alignof(T), q.get_device()));
+      usm::alloc::device, detail::usm_bytes<T>(n), alignof(T), q.get_device()));
 }
 inline void *malloc_shared(size_t bytes, const queue &q,
                            const property_list & = {}) {
@@ -80,34 +80,52 @@ inline void *aligned_alloc(size_t al, size_t bytes, const queue &q,
 template <typename T>
 T *aligned_alloc_shared(size_t al, size_t n, const queue &q,
                         const property_list &p = {}) {
-  return static_cast<T *>(aligned_alloc_shared(al, n * sizeof(T), q, p));
+  return static_cast<T *>(
+      aligned_alloc_shared(al, detail::usm_bytes<T>(n), q, p));
 }
 template <typename T>
 T *aligned_alloc_host(size_t al, size_t n, const queue &q,
                       const property_list &p = {}) {
-  return static_cast<T *>(aligned_alloc_host(al, n * sizeof(T), q, p));
+  return static_cast<T *>(
+      aligned_alloc_host(al, detail::usm_bytes<T>(n), q, p));
 }
 template <typename T>
 T *aligned_alloc_device(size_t al, size_t n, const queue &q,
                         const property_list &p = {}) {
-  return static_cast<T *>(aligned_alloc_device(al, n * sizeof(T), q, p));
+  return static_cast<T *>(
+      aligned_alloc_device(al, detail::usm_bytes<T>(n), q, p));
 }
 template <typename T>
 T *malloc(size_t n, const queue &q, usm::alloc kind,
           const property_list &p = {}) {
-  return static_cast<T *>(aligned_alloc(alignof(T), n * sizeof(T), q, kind, p));
+  return static_cast<T *>(
+      aligned_alloc(alignof(T), detail::usm_bytes<T>(n), q, kind, p));
 }
 template <typename T>
 T *aligned_alloc(size_t al, size_t n, const queue &q, usm::alloc kind,
                  const property_list &p = {}) {
-  return static_cast<T *>(aligned_alloc(al, n * sizeof(T), q, kind, p));
+  return static_cast<T *>(
+      aligned_alloc(al, detail::usm_bytes<T>(n), q, kind, p));
 }
 inline void free(void *ptr, const queue &) {
-  if (!detail::usm_raw_free(ptr))
+  if (!detail::usm_raw_free(ptr)) {
+#if PARAS_GAUDI_BACKEND
+    throw exception(make_error_code(errc::invalid),
+                    "Unknown Gaudi USM allocation");
+#else
     std::free(ptr);
+#endif
+  }
 }
 
-#if PARAS_GPU_BACKEND
+#if PARAS_GAUDI_BACKEND
+inline event queue::memcpy(void *dest, const void *src, size_t numBytes) {
+  return submit([&](handler &h) { h.memcpy(dest, src, numBytes); });
+}
+inline event queue::memset(void *ptr, int value, size_t numBytes) {
+  return submit([&](handler &h) { h.memset(ptr, value, numBytes); });
+}
+#elif PARAS_GPU_BACKEND
 inline event queue::memcpy(void *dest, const void *src, size_t numBytes) {
   if (dev_.is_gpu())
     return get_or_create_gpu_pool().memcpy(dest, src, numBytes);
@@ -144,7 +162,7 @@ inline event queue::memset(void *ptr, int value, size_t numBytes) {
 #endif
 
 template <typename T> event queue::copy(const T *src, T *dest, size_t count) {
-  return memcpy(dest, src, count * sizeof(T));
+  return memcpy(dest, src, detail::usm_bytes<T>(count));
 }
 
 template <typename T, usm::alloc AllocKind, std::size_t Alignment = 0>
@@ -177,8 +195,8 @@ public:
 
   T *allocate(std::size_t count) {
     const std::size_t al = Alignment > alignof(T) ? Alignment : alignof(T);
-    T *p = static_cast<T *>(
-        detail::usm_raw_alloc(AllocKind, count * sizeof(T), al, dev_));
+    T *p = static_cast<T *>(detail::usm_raw_alloc(
+        AllocKind, detail::usm_bytes<T>(count), al, dev_));
     if (p == nullptr && count != 0)
       throw exception(make_error_code(errc::memory_allocation),
                       "usm_allocator: allocation failed");

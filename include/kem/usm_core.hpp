@@ -31,6 +31,9 @@
 #include "sycl/device.hpp"
 #include "sycl/exception.hpp"
 #include "sycl/usm_alloc.hpp"
+#if PARAS_GAUDI_BACKEND
+#include "kem_gaudi/device.hpp"
+#endif
 
 namespace sycl {
 namespace detail {
@@ -40,15 +43,19 @@ struct usm_record {
   std::size_t bytes;
   usm::alloc kind;
   device dev;
+#if PARAS_GAUDI_BACKEND
+  std::shared_ptr<paras_gaudi::detail::allocation> gaudi{};
+#endif
 };
 
 inline std::mutex &usm_mutex() {
-  static std::mutex m;
-  return m;
+  // Python extension pools can free USM after ordinary static destruction.
+  static auto *m = new std::mutex;
+  return *m;
 }
 inline std::map<std::uintptr_t, usm_record> &usm_records() {
-  static std::map<std::uintptr_t, usm_record> r;
-  return r;
+  static auto *r = new std::map<std::uintptr_t, usm_record>;
+  return *r;
 }
 
 inline bool usm_find(const void *ptr, std::uintptr_t &start, usm_record &rec) {
@@ -66,6 +73,14 @@ inline bool usm_find(const void *ptr, std::uintptr_t &start, usm_record &rec) {
   start = it->first;
   rec = it->second;
   return true;
+}
+
+template <class T> inline size_t usm_bytes(size_t count) {
+#if PARAS_GAUDI_BACKEND
+  return paras_gaudi::detail::checked_mul(count, sizeof(T));
+#else
+  return count * sizeof(T);
+#endif
 }
 
 inline bool is_power_of_two(std::size_t v) { return v && !(v & (v - 1)); }
@@ -121,6 +136,24 @@ inline void *usm_raw_alloc(usm::alloc kind, std::size_t bytes,
     return nullptr;
   if (alignment != 0 && !is_power_of_two(alignment))
     return nullptr;
+#if PARAS_GAUDI_BACKEND
+  if (dev.get_backend() == backend::gaudi) {
+    const auto mask = alignment ? alignment - 1 : 0;
+    if (bytes > SIZE_MAX - mask)
+      return nullptr;
+    try {
+      auto storage = std::make_shared<paras_gaudi::detail::allocation>(
+          dev, kind == usm::alloc::device, bytes + mask, mask);
+      auto user = (reinterpret_cast<uintptr_t>(storage->base) + mask) & ~mask;
+      std::lock_guard lock(usm_mutex());
+      usm_records().emplace(
+          user, usm_record{storage->base, bytes, kind, dev, storage});
+      return reinterpret_cast<void *>(user);
+    } catch (const std::bad_alloc &) {
+      return nullptr;
+    }
+  }
+#endif
   const std::size_t natural =
       alignof(std::max_align_t) > 256 ? alignof(std::max_align_t) : 256;
   const std::size_t extra = alignment > natural ? alignment : 0;
@@ -141,16 +174,21 @@ inline void *usm_raw_alloc(usm::alloc kind, std::size_t bytes,
 inline bool usm_raw_free(void *ptr) {
   if (ptr == nullptr)
     return true;
-  usm_record rec;
-  {
+  // Extract without default-constructing a device (which probes hardware).
+  auto node = [ptr] {
     std::lock_guard<std::mutex> lock(usm_mutex());
-    auto &recs = usm_records();
-    auto it = recs.find(reinterpret_cast<std::uintptr_t>(ptr));
-    if (it == recs.end())
-      return false;
-    rec = it->second;
-    recs.erase(it);
+    return usm_records().extract(reinterpret_cast<std::uintptr_t>(ptr));
+  }();
+  if (node.empty())
+    return false;
+  auto &rec = node.mapped();
+#if PARAS_GAUDI_BACKEND
+  if (rec.gaudi) {
+    paras_gaudi::detail::check(synDeviceSynchronize(rec.gaudi->owner->id),
+                               "synDeviceSynchronize before free");
+    return true;
   }
+#endif
   usm_backend_free(rec.base, rec.kind, rec.dev);
   return true;
 }
@@ -223,58 +261,64 @@ inline void *aligned_alloc(std::size_t alignment, std::size_t bytes,
 template <typename T>
 T *malloc_device(std::size_t count, const device &dev, const context &ctx,
                  const property_list &p = {}) {
-  return static_cast<T *>(
-      aligned_alloc_device(alignof(T), count * sizeof(T), dev, ctx, p));
+  return static_cast<T *>(aligned_alloc_device(
+      alignof(T), detail::usm_bytes<T>(count), dev, ctx, p));
 }
 template <typename T>
 T *malloc_host(std::size_t count, const context &ctx,
                const property_list &p = {}) {
   return static_cast<T *>(
-      aligned_alloc_host(alignof(T), count * sizeof(T), ctx, p));
+      aligned_alloc_host(alignof(T), detail::usm_bytes<T>(count), ctx, p));
 }
 template <typename T>
 T *malloc_shared(std::size_t count, const device &dev, const context &ctx,
                  const property_list &p = {}) {
-  return static_cast<T *>(
-      aligned_alloc_shared(alignof(T), count * sizeof(T), dev, ctx, p));
+  return static_cast<T *>(aligned_alloc_shared(
+      alignof(T), detail::usm_bytes<T>(count), dev, ctx, p));
 }
 template <typename T>
 T *aligned_alloc_device(std::size_t alignment, std::size_t count,
                         const device &dev, const context &ctx,
                         const property_list &p = {}) {
-  return static_cast<T *>(
-      aligned_alloc_device(alignment, count * sizeof(T), dev, ctx, p));
+  return static_cast<T *>(aligned_alloc_device(
+      alignment, detail::usm_bytes<T>(count), dev, ctx, p));
 }
 template <typename T>
 T *aligned_alloc_host(std::size_t alignment, std::size_t count,
                       const context &ctx, const property_list &p = {}) {
   return static_cast<T *>(
-      aligned_alloc_host(alignment, count * sizeof(T), ctx, p));
+      aligned_alloc_host(alignment, detail::usm_bytes<T>(count), ctx, p));
 }
 template <typename T>
 T *aligned_alloc_shared(std::size_t alignment, std::size_t count,
                         const device &dev, const context &ctx,
                         const property_list &p = {}) {
-  return static_cast<T *>(
-      aligned_alloc_shared(alignment, count * sizeof(T), dev, ctx, p));
+  return static_cast<T *>(aligned_alloc_shared(
+      alignment, detail::usm_bytes<T>(count), dev, ctx, p));
 }
 template <typename T>
 T *malloc(std::size_t count, const device &dev, const context &ctx,
           usm::alloc kind, const property_list &p = {}) {
-  return static_cast<T *>(
-      aligned_alloc(alignof(T), count * sizeof(T), dev, ctx, kind, p));
+  return static_cast<T *>(aligned_alloc(alignof(T), detail::usm_bytes<T>(count),
+                                        dev, ctx, kind, p));
 }
 template <typename T>
 T *aligned_alloc(std::size_t alignment, std::size_t count, const device &dev,
                  const context &ctx, usm::alloc kind,
                  const property_list &p = {}) {
   return static_cast<T *>(
-      aligned_alloc(alignment, count * sizeof(T), dev, ctx, kind, p));
+      aligned_alloc(alignment, detail::usm_bytes<T>(count), dev, ctx, kind, p));
 }
 
 inline void free(void *ptr, const context &) {
-  if (!detail::usm_raw_free(ptr))
+  if (!detail::usm_raw_free(ptr)) {
+#if PARAS_GAUDI_BACKEND
+    throw exception(make_error_code(errc::invalid),
+                    "Unknown Gaudi USM allocation");
+#else
     std::free(ptr);
+#endif
+  }
 }
 
 } // namespace sycl

@@ -640,8 +640,9 @@ inline sycl::device default_device() {
   static const auto *cards = new std::vector<sycl::device>(
       sycl::device::get_devices(sycl::info::device_type::accelerator));
   if (cards->empty())
-    throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
-                          "No Gaudi 2 module found. Check hl-smi and device access.");
+    throw sycl::exception(
+        sycl::make_error_code(sycl::errc::runtime),
+        "No Gaudi 2 module found. Check hl-smi and device access.");
   return cards->front();
 #else
   const auto devs = sycl::device::get_devices(sycl::info::device_type::all);

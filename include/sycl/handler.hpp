@@ -115,9 +115,37 @@ class handler {
   cuda_threadpool *gpu_pool_;
   std::vector<event> deps_;
   event result_;
+#if PARAS_GAUDI_BACKEND
+  std::shared_ptr<paras_gaudi::detail::stream> gaudi_;
+#endif
 
 public:
   handler() : pool_(nullptr), gpu_pool_(nullptr), local_memory_bytes_(0) {}
+
+#if PARAS_GAUDI_BACKEND
+  explicit handler(std::shared_ptr<paras_gaudi::detail::stream> stream)
+      : handler() {
+    gaudi_ = std::move(stream);
+  }
+
+  template <class F> void paras_gaudi_enqueue(F fn) {
+    if (!gaudi_)
+      throw std::invalid_argument("Gaudi operation requires a queue");
+    result_ = paras_gaudi::detail::stream::enqueue(gaudi_, deps_, fn);
+  }
+
+  void paras_gaudi_fallback() {
+    wait_for_dependencies();
+    std::lock_guard lock(gaudi_->submission_mutex);
+    gaudi_->sync();
+    // A generic closure is opaque and may capture pointers indirectly.
+    std::lock_guard records(detail::usm_mutex());
+    for (auto &[addr, r] : detail::usm_records())
+      if (r.gaudi && r.gaudi->hbm)
+        throw std::runtime_error("Gaudi host fallback requires host-accessible "
+                                 "memory. Device USM is still allocated.");
+  }
+#endif
 
   handler(threadpool &p)
       : pool_(&p), gpu_pool_(nullptr), local_memory_bytes_(0) {}
@@ -182,6 +210,15 @@ public:
   }
 
   template <typename FunctorT> void host_task(FunctorT &&hostFunction) {
+#if PARAS_GAUDI_BACKEND
+    paras_gaudi_enqueue([&](auto &s) {
+      s.sync();
+      if constexpr (std::is_invocable_v<FunctorT &, interop_handle>)
+        hostFunction(interop_handle(&s, backend::gaudi));
+      else
+        hostFunction();
+    });
+#else
     auto promise = std::make_shared<std::promise<void>>();
     std::vector<event> deps = deps_;
     const bool sync_gpu = gpu_pool_ != nullptr;
@@ -211,6 +248,7 @@ public:
       state->prof_end.store(sycl::event::paras_now_ns());
       promise->set_value();
     }).detach();
+#endif
   }
 
   event paras_take_event() {
@@ -316,12 +354,20 @@ public:
   template <typename... Ts> void set_args(Ts &&...) {}
 
   template <typename T> void copy(const T *src, T *dest, std::size_t count) {
+#if PARAS_GAUDI_BACKEND
+    memcpy(dest, src, detail::usm_bytes<T>(count));
+#else
     memcpy(dest, src, count * sizeof(T));
+#endif
   }
   template <typename T> void fill(T *ptr, const T &pattern, std::size_t count) {
+#if PARAS_GAUDI_BACKEND
+    paras_gaudi_enqueue([&](auto &s) { s.fill(ptr, pattern, count); });
+#else
     const T value = pattern;
     parallel_for<detail::paras_internal_kernel>(
         range<1>(count), [=](id<1> i) { ptr[i[0]] = value; });
+#endif
   }
 
   template <typename AccessorT, typename T,
@@ -438,6 +484,12 @@ public:
 
   template <typename injectCustomFunc>
   void parasSYCL_enqueue_custom_operation(injectCustomFunc &&cgf) {
+#if PARAS_GAUDI_BACKEND
+    paras_gaudi_enqueue([&](auto &s) {
+      interop_handle ih(&s, backend::gaudi);
+      cgf(ih);
+    });
+#else
     if (gpu_pool_ == nullptr) {
       throw std::runtime_error(
           "custom CUDA operation has no cuda_threadpool backend");
@@ -457,6 +509,7 @@ public:
       throw;
     }
     paras_gpu_command_enqueued(true);
+#endif
   }
 
 private:
