@@ -740,8 +740,8 @@ int main(int argc, const char **argv) {
   clang::tooling::ClangTool tool(options.getCompilations(),
                                  options.getSourcePathList());
 
-  const bool gpuBackend = compilerFlags[3][0] == "cuda" ||
-                          compilerFlags[3][0] == "hip";
+  const bool gpuBackend =
+      compilerFlags[3][0] == "cuda" || compilerFlags[3][0] == "hip";
   clang::IgnoringDiagConsumer ignorePreparseDiags;
   if (gpuBackend && !std::getenv("PARAS_SHOW_PREPARSE_DIAGS"))
     tool.setDiagnosticConsumer(&ignorePreparseDiags);

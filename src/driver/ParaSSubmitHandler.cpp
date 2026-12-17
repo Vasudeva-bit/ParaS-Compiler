@@ -52,6 +52,11 @@ static bool isAssignedToSyclEvent(const clang::CallExpr *CE,
 
 void SubmitFunctionCallback::run(
     const clang::ast_matchers::MatchFinder::MatchResult &result) {
+  if (const auto *call =
+          result.Nodes.getNodeAs<clang::CallExpr>("gaudi-kernel")) {
+    lowerGaudi(*call, *result.Context);
+    return;
+  }
   std::string tpool_func_Call = "";
 
   if (const clang::TemplateArgument *DimArg =

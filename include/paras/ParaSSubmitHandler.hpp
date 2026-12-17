@@ -46,6 +46,7 @@ public:
   void
   run(const clang::ast_matchers::MatchFinder::MatchResult &result) override;
 
+  void lowerGaudi(const clang::CallExpr &call, clang::ASTContext &ctx);
   void HandleHeaders(const clang::SourceManager &SM);
 };
 

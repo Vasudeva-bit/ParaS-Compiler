@@ -13,6 +13,7 @@ add_executable(parascc
 	driver/Executor.cpp
 	driver/Preprocessor.cpp
 	driver/ParaSConsumer.cpp
+	driver/ParaSGaudi.cpp
 	driver/ParaSQueueHandler.cpp
 	driver/ParaSFuncParameterHandler.cpp
 	driver/ParaSVarDeclHandler.cpp

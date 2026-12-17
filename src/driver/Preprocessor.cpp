@@ -23,6 +23,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "paras/Preprocessor.hpp"
+#include <iomanip>
 
 namespace preprocessor {
 std::string generate_output_filename() {
@@ -45,6 +46,14 @@ void process_file(const std::string &inputfile, const std::string &outputfile,
   std::ofstream fout(outputfile);
   if (!fout) {
     std::cerr << "Cannot open output file: " << outputfile << "\n";
+    return;
+  }
+
+  // Gaudi definitions are selected by sycl.hpp. Preserve diagnostic locations
+  // through both compiler passes and avoid injecting a second execution
+  // backend.
+  if (bkend_target[0] == "gaudi") {
+    fout << "#line 1 " << std::quoted(inputfile) << "\n" << fin.rdbuf();
     return;
   }
 
