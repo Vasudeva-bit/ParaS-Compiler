@@ -659,6 +659,11 @@ std::vector<std::vector<std::string>> parseCommandLineArgs(int argc,
     row2.push_back(current);
   }
 
+  // The AST pass receives link inputs but cannot consume them. Keep all
+  // original warnings enabled in the final compiler invocation.
+  if (bkend_target[0] == "gaudi")
+    row0.push_back("-Wno-unused-command-line-argument");
+
   if (!have_cpp && have_ofile) {
     is_link_only = true;
   }

@@ -28,6 +28,7 @@
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/Rewrite/Core/Rewriter.h>
+#include <map>
 #include <string>
 #include <unordered_set>
 
@@ -37,6 +38,11 @@ private:
   clang::Rewriter &rewriter;
   static std::unordered_set<std::string> ProcessedFiles;
   std::vector<std::string> bkend_target;
+  struct GaudiSite {
+    clang::SourceRange range;
+    std::string replacement;
+  };
+  std::map<unsigned, GaudiSite> gaudiSites;
 
 public:
   SubmitFunctionCallback(clang::Rewriter &r) : rewriter(r) {}
@@ -47,6 +53,7 @@ public:
   run(const clang::ast_matchers::MatchFinder::MatchResult &result) override;
 
   void lowerGaudi(const clang::CallExpr &call, clang::ASTContext &ctx);
+  void applyGaudiRewrites();
   void HandleHeaders(const clang::SourceManager &SM);
 };
 

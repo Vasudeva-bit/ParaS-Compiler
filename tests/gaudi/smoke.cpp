@@ -43,6 +43,11 @@ template <class T> static void precision(sycl::queue &q, float *a, float *c) {
   q.copy(c, result, 6).wait();
   for (int i = 0; i < 6; ++i)
     assert(result[i] == 2 * (i - 3));
+  binary(q, op::add, {6}, x, x, y, 2.f);
+  unary(q, op::cast, {6}, y, c);
+  q.copy(c, result, 6).wait();
+  for (int i = 0; i < 6; ++i)
+    assert(result[i] == 3 * (i - 3));
   sycl::free(x, q);
   sycl::free(y, q);
 }
@@ -241,6 +246,16 @@ static void exercise(sycl::device card) {
   q.copy(c, result, 4).wait();
   assert(result[0] == -10 && result[1] == 0 && result[2] == 8 &&
          result[3] == 9);
+
+  q.parallel_for(sycl::range<2>(2, 2), [=](sycl::id<2> i) {
+    float sum = 0;
+    for (int j = 0; j < 3; ++j)
+      sum += b[j * 2 + i[1]] * a[i[0] * 3 + j];
+    c[i[0] * 2 + i[1]] = sum;
+  });
+  q.copy(c, result, 4).wait();
+  assert(result[0] == -10 && result[1] == -6 && result[2] == 5 &&
+         result[3] == 6);
 
   bool rejected = false;
   try {

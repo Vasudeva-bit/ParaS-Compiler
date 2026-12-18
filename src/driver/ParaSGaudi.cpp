@@ -232,7 +232,7 @@ class Matcher {
     auto *inc = dyn_cast_or_null<UnaryOperator>(loop->getInc());
     if (!loopVar || !loopVar->hasLocalStorage() || !loopVar->hasInit() ||
         !literal(loopVar->getInit(), 0) ||
-        !ctx.hasSameType(loopVar->getType(), ctx.getSizeType()) || !cmp ||
+        loopVar->getType().isVolatileQualified() || !cmp ||
         !ref(cmp->left, loopVar) || !invariant(cmp->right) || !inc ||
         !inc->isIncrementOp() || !ref(inc->getSubExpr(), loopVar))
       return {};
@@ -259,6 +259,10 @@ class Matcher {
       return binary(a->getIdx(), BO_Add);
     };
     auto ai = offset(a), bi = offset(b), ci = offset(c);
+    if (bi && ref(bi->right, loopVar)) {
+      std::swap(a, b);
+      std::swap(ai, bi);
+    }
     if (!ai || !bi || !ci || !ref(ai->right, loopVar) ||
         !component(bi->right, 1) || !component(ci->right, 1))
       return {};
@@ -267,13 +271,35 @@ class Matcher {
     if (!ar || !br || !cr || !component(ar->left, 0) ||
         !ref(br->left, loopVar) || !component(cr->left, 0))
       return {};
-    auto *k = dyn_cast<DeclRefExpr>(strip(cmp->right));
-    auto *n = dyn_cast<DeclRefExpr>(strip(cr->right));
-    if (!k || !n || !invariant(n) || !ref(ar->right, k->getDecl()) ||
-        !ref(br->right, n->getDecl()) ||
-        !k->getType()->isUnsignedIntegerType() ||
-        !n->getType()->isUnsignedIntegerType())
+    auto extent = [&](const Expr *raw, const Expr *stride) -> const Expr * {
+      auto *value = strip(raw);
+      if (!invariant(value))
+        return nullptr;
+      if (auto *r = dyn_cast<DeclRefExpr>(value))
+        return value->getType()->isUnsignedIntegerType() &&
+                       ref(stride, r->getDecl())
+                   ? value
+                   : nullptr;
+      if (auto *i = dyn_cast<IntegerLiteral>(value);
+          i && i->getValue().getActiveBits() <= 31 &&
+          literal(stride, i->getValue().getZExtValue()))
+        return value;
+      return nullptr;
+    };
+    auto *k = extent(cmp->right, ar->right);
+    auto *n = extent(cr->right, br->right);
+    if (!k || !n)
       return {};
+    // With a narrower counter, prove that the increment and j*N fit.
+    if (!ctx.hasSameType(loopVar->getType(), ctx.getSizeType())) {
+      auto *rows = dyn_cast<IntegerLiteral>(k);
+      auto *cols = dyn_cast<IntegerLiteral>(n);
+      if (!loopVar->getType()->isSpecificBuiltinType(BuiltinType::Int) ||
+          !rows || !cols ||
+          rows->getValue().getZExtValue() * cols->getValue().getZExtValue() >
+              INT32_MAX)
+        return {};
+    }
     return Descriptor{Descriptor::Matrix,
                       "",
                       {a->getBase(), b->getBase(), c->getBase(), k, n}};
@@ -409,7 +435,8 @@ public:
           return {};
         if (auto *b = base(c->getArg(1)))
           return Descriptor{Descriptor::Binary, id, {a, b, out}};
-        if (id == "max" && zero(c->getArg(1)))
+        // std::max(x, 0) preserves a first-operand NaN or negative zero.
+        if (name == "sycl::max" && zero(c->getArg(1)))
           return Descriptor{Descriptor::Unary, "relu", {a, out}};
       } else if (c->getNumArgs() == 1) {
         return Descriptor{
@@ -419,28 +446,18 @@ public:
     return {};
   }
 };
-} // namespace
-
-void SubmitFunctionCallback::lowerGaudi(const clang::CallExpr &call,
-                                        clang::ASTContext &ctx) {
-  using namespace clang;
-  if (call.getNumArgs() < 2 || call.getNumArgs() > 3)
-    return;
-  auto *lambda =
-      dyn_cast_or_null<LambdaExpr>(strip(call.getArg(call.getNumArgs() - 1)));
-  if (!lambda || lambda->getBeginLoc().isMacroID() ||
-      lambda->getEndLoc().isMacroID())
-    return;
+std::string describeGaudi(const CallExpr &call, const LambdaExpr *lambda,
+                          ASTContext &ctx) {
   auto *fn = lambda->getCallOperator();
   if (fn->getNumParams() < 1 || fn->getNumParams() > 2)
-    return;
+    return {};
   if (fn->getNumParams() == 2) {
     if (call.getNumArgs() != 3)
-      return;
+      return {};
     const auto *red = call.getArg(1)->getType()->getAsCXXRecordDecl();
     if (!red ||
         red->getQualifiedNameAsString() != "sycl::detail::reduction_desc")
-      return;
+      return {};
   }
   auto *param = fn->getParamDecl(0);
   auto rangeType = call.getArg(0)->getType();
@@ -452,11 +469,11 @@ void SubmitFunctionCallback::lowerGaudi(const clang::CallExpr &call,
        rank(param->getType(), "sycl::item") != dims &&
        !(dims == 1 &&
          ctx.hasSameUnqualifiedType(param->getType(), ctx.getSizeType()))))
-    return;
+    return {};
   Matcher matcher(param, dims, ctx);
   auto desc = matcher.match(lambda);
   if (!desc)
-    return;
+    return {};
   auto source = [&](SourceRange range) {
     return Lexer::getSourceText(CharSourceRange::getTokenRange(range),
                                 ctx.getSourceManager(), ctx.getLangOpts())
@@ -464,17 +481,17 @@ void SubmitFunctionCallback::lowerGaudi(const clang::CallExpr &call,
   };
   auto captures = source(lambda->getIntroducerRange());
   if (captures.empty())
-    return;
+    return {};
   std::string result = "::paras_gaudi::detail::kernel{" + captures +
                        (matcher.strides[1] ? "(const auto &__paras_range) { "
                                            : "(const auto &) { ");
   for (int axis = 1; axis < dims; ++axis) {
     if (auto *stride = matcher.strides[axis]) {
       if (stride->getBeginLoc().isMacroID() || stride->getEndLoc().isMacroID())
-        return;
+        return {};
       auto value = source(stride->getSourceRange());
       if (value.empty())
-        return;
+        return {};
       result += "::paras_gaudi::detail::check_extent(__paras_range[" +
                 std::to_string(axis) + "], (" + value + ")); ";
     }
@@ -491,10 +508,10 @@ void SubmitFunctionCallback::lowerGaudi(const clang::CallExpr &call,
   bool first = true;
   for (auto *arg : desc->operands) {
     if (arg->getBeginLoc().isMacroID() || arg->getEndLoc().isMacroID())
-      return;
+      return {};
     auto text = source(arg->getSourceRange());
     if (text.empty())
-      return;
+      return {};
     if (!first)
       result += ", ";
     first = false;
@@ -509,5 +526,35 @@ void SubmitFunctionCallback::lowerGaudi(const clang::CallExpr &call,
   auto emitted = std::count(result.begin(), result.end(), '\n');
   if (lines > emitted)
     result.append(lines - emitted, '\n');
-  rewriter.ReplaceText(lambda->getSourceRange(), result);
+  return result;
+}
+} // namespace
+
+void SubmitFunctionCallback::lowerGaudi(const clang::CallExpr &call,
+                                        clang::ASTContext &ctx) {
+  using namespace clang;
+  if (call.getNumArgs() < 2 || call.getNumArgs() > 3 ||
+      call.isInstantiationDependent())
+    return;
+  auto *lambda =
+      dyn_cast_or_null<LambdaExpr>(strip(call.getArg(call.getNumArgs() - 1)));
+  if (!lambda || lambda->getBeginLoc().isMacroID() ||
+      lambda->getEndLoc().isMacroID() ||
+      ctx.getSourceManager().isInSystemHeader(lambda->getBeginLoc()))
+    return;
+  auto replacement = describeGaudi(call, lambda, ctx);
+  const auto key = lambda->getBeginLoc().getRawEncoding();
+  auto [it, inserted] = gaudiSites.try_emplace(
+      key, GaudiSite{lambda->getSourceRange(), replacement});
+  // One unsupported or conflicting instantiation vetoes the entire edit.
+  // The original lambda then reaches the normal rejection or fallback path.
+  if (!inserted && it->second.replacement != replacement)
+    it->second.replacement.clear();
+}
+
+void SubmitFunctionCallback::applyGaudiRewrites() {
+  for (auto &[location, site] : gaudiSites)
+    if (!site.replacement.empty())
+      rewriter.ReplaceText(site.range, site.replacement);
+  gaudiSites.clear();
 }

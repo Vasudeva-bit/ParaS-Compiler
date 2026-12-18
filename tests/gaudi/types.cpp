@@ -45,3 +45,15 @@ float *allocate_in_another_tu(sycl::queue &q) {
   q.fill(p, 42.f, 1);
   return p;
 }
+
+// Both concrete instantiations refer to one lambda in the source file.
+template <class T>
+void add_template(sycl::queue &q, const T *a, const T *b, T *dst) {
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for(16, [=](sycl::id<1> i) { dst[i] = a[i] + b[i]; });
+  });
+}
+template void add_template<float>(sycl::queue &, const float *, const float *,
+                                  float *);
+template void add_template<sycl::half>(sycl::queue &, const sycl::half *,
+                                       const sycl::half *, sycl::half *);

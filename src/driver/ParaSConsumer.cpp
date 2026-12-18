@@ -52,12 +52,14 @@ ParaSConsumer::ParaSConsumer(clang::Rewriter &r,
              (backend_target[0] == "cuda" || backend_target[0] == "hip");
 
   if (!backend_target.empty() && backend_target[0] == "gaudi") {
-    matchers.addMatcher(traverse(clang::TK_IgnoreUnlessSpelledInSource,
-                                 callExpr(callee(functionDecl(hasAnyName(
+    // Concrete template specializations share source locations. Collect them
+    // before deciding whether a single source rewrite is valid for all.
+    matchers.addMatcher(
+        traverse(clang::TK_AsIs, callExpr(callee(functionDecl(hasAnyName(
                                               "sycl::queue::parallel_for",
                                               "sycl::handler::parallel_for"))))
                                      .bind("gaudi-kernel")),
-                        &s_callback);
+        &s_callback);
     return;
   }
 
@@ -285,6 +287,7 @@ private:
 
 void ParaSConsumer::HandleTranslationUnit(clang::ASTContext &context) {
   matchers.matchAST(context);
+  s_callback.applyGaudiRewrites();
   paras::rewriteKernelAttributes(context, rewriter, gpuBuild);
   if (gpuBuild && !std::getenv("PARAS_NO_IMPLICIT_HD_TEMPLATES")) {
     ExplicitHostInstantiations pass(rewriter, context);

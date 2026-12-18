@@ -20,6 +20,14 @@
 
 #include <sycl/sycl.hpp>
 #include <cassert>
+#include <cmath>
+#include <limits>
+
+// The float specialization alone would match. Editing this shared source
+// site would also change the unsupported double specialization.
+template <class T> void mixed(sycl::queue &q, T *x) {
+  q.parallel_for(1, [=](sycl::id<1> i) { x[i] = x[i] + x[i]; }).wait();
+}
 
 int main() {
   sycl::queue q;
@@ -37,6 +45,14 @@ int main() {
   assert(c[4] == 5);
   q.single_task([=] { a[0] = 12; });
   assert(a[0] == 12);
+  double d = 1.5;
+  mixed(q, a);
+  mixed(q, &d);
+  assert(a[0] == 24 && d == 3);
+  a[0] = -0.f;
+  a[1] = std::numeric_limits<float>::quiet_NaN();
+  q.parallel_for(2, [=](sycl::id<1> i) { c[i] = std::max(a[i], 0.f); }).wait();
+  assert(std::signbit(c[0]) && std::isnan(c[1]));
   auto p = sycl::malloc_device<float>(4, q);
   bool rejected = false;
   try {

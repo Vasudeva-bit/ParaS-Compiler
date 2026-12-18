@@ -182,7 +182,14 @@ int executor(std::vector<std::string> command,
       command.insert(command.begin() + 1, "-resource-dir");
       command.insert(command.begin() + 2, bkend_target[2]);
     }
-    appendRuntimeLinkFlags(command);
+    const bool gaudiCompileOnly =
+        bkend_target[0] == "gaudi" &&
+        std::any_of(command.begin(), command.end(), [](const auto &arg) {
+          return arg == "-c" || arg == "-S" || arg == "-E" ||
+                 arg == "-fsyntax-only" || arg == "-M" || arg == "-MM";
+        });
+    if (!gaudiCompileOnly)
+      appendRuntimeLinkFlags(command);
   }
 
   std::vector<char *> args;
