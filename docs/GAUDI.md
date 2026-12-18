@@ -14,12 +14,13 @@ The target SDK is SynapseAI 1.22.1. Provide both `synapse_api.h` and
 fallback settings for every translation unit in an executable or extension.
 Rebuild and reinstall the compiler, headers and `libDeviceDiscoveryModule.so`
 together. All consumers must use one copy of that shared library and a
-compatible C++ ABI. It now exports the versioned Gaudi registry without
-requiring the SDK at compiler build time. Rebuild existing extensions and
-keep provider libraries loaded until their queues and allocations are gone.
+compatible C++ ABI. The new `registry_v2` symbol checks common ABI differences
+at link or load time. Rebuild existing extensions. Keep provider libraries and
+Synapse loaded until all callbacks, events, queues and allocations are gone.
+Building the compiler and discovery library still requires no Synapse SDK.
 
 ```bash
-hl-smi -Q name,module_id --format=csv,noheader,nounits
+hl-smi -Q name,module_id,index,memory.total,driver_version --format=csv,noheader,nounits
 export GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so
 parascc -parasdevice gaudi:gaudi2 -std=c++20 -I/usr/include/habanalabs \
   tests/gaudi/smoke.cpp -L/usr/lib/habanalabs \
@@ -43,6 +44,19 @@ differ from the vector index and the acquired `synDeviceId`. Acquisition is
 lazy and uses `synDeviceAcquireByModuleId`. The runtime shares a card across
 its queues and allocations. Cross-module USM operations are rejected. Use
 separate processes per module if the installed runtime limits acquisition.
+
+Set visibility before the first query. Discovery is cached. Following
+[Intel's device selection conventions](https://docs.habana.ai/en/latest/Orchestration/Multiple_Tenants_on_HPU/Multiple_Dockers_each_with_Single_Workload.html),
+`HABANA_VISIBLE_MODULES` selects module IDs and `HABANA_VISIBLE_DEVICES`
+selects physical indices. ParaS accepts `all` or comma-separated nonnegative
+integers. It applies both filters when supplied. An empty or invalid list
+selects no cards. This filter cannot grant access to a hidden card.
+
+The [hl-smi query](https://docs.habana.ai/en/latest/Management_and_Monitoring/Embedded_System_Tools_Guide/System_Management_Interface_Tool.html)
+uses PATH, then `/usr/bin/hl-smi`. Older tools can return only name, module
+and optionally index. Without an index an explicit index list selects no
+cards. If memory or driver metadata is unavailable, the defaults are 96 GiB
+and `unknown`. An image without hl-smi cannot enumerate cards in v0.5.
 
 Set `PARAS_GAUDI_AS_GPU=1` for legacy code that enumerates
 `device_type::gpu`. Returned devices still report `is_accelerator()` and
@@ -93,14 +107,17 @@ void scaled_relu(sycl::queue &q, const float *x, const float *y,
 
 Queue copies share a stream. Submissions on one stream are serialized even
 without the in-order property. Independent queues have separate streams.
-Same-module dependencies use native stream waits. Foreign dependencies use a
-host wait. Keep buffers alive through completion, especially for host tasks.
+Same-module native dependencies use stream waits. Foreign devices require
+a host wait. Keep buffers alive through completion, especially for host tasks.
+While a deferred command has yet to finish, freeing a registered operand can
+throw `std::logic_error`. Wait for its event and retry. This early rejection
+leaves the allocation usable.
 Free waits on the last recorded use of the allocation on each participating
 stream. A native address exported via interop also requires a device wait,
 since outside code can submit work on other streams. Failed submission
-recovery may need that wait as well. If free throws, the allocation stays
-registered and rejects new submissions. Retry free after resolving the
-failure. The process-lifetime registry supports late extension destructors.
+recovery may need that wait as well. If synchronization or native release
+fails during free, the allocation stays registered and rejects new submissions.
+Retry free after resolving the failure. The process-lifetime registry supports late extension destructors.
 
 Each stream retains up to 128 recipes keyed by GUID, types, shapes and
 parameters, including the exact alpha bits. Strides follow from the
@@ -116,7 +133,10 @@ The driver replaces only the kernel lambda in recognized `queue::parallel_for`
 and `handler::parallel_for` calls. This preserves captures, range evaluation,
 command-group setup and dependencies, including with `PARAS_NO_QUEUE_REWRITE=1`.
 Memory shortcuts use the queue runtime directly. Use `--otf` to inspect
-the generated C++.
+the generated C++. For a function template, the driver considers concrete
+instantiations seen in the translation unit. All must agree on the same edit
+at a shared lambda site. Split incompatible specializations into separate
+helpers or use explicit operations.
 
 - Pointwise assignments use a common linear index. Use `id<1>`, `size_t`,
   `item<D>::get_linear_id()`, or contiguous row-major expressions such as
@@ -126,12 +146,17 @@ the generated C++.
   min, max, fmin and fmax. Scaled add and subtract take a work-item-independent
   float multiplier. Unary forms include negation, absolute value, sqrt, exp,
   tanh, casts and ReLU. Use the explicit API for GELU and sigmoid.
+  `std::max(x, 0.f)` can preserve a NaN or negative zero in x and is excluded
+  from ReLU matching. Use `sycl::max(x, 0.f)` only where device ReLU semantics
+  are acceptable. Use float scalars such as `2.f` to avoid double promotion.
 - Scalar SYCL reductions accept plus, minimum and maximum with a direct
   input element and a reducer reference. Existing output values participate
   unless initialization to the identity was requested.
 - A canonical two-dimensional float accumulation loop lowers to GEMM.
-  See [smoke.cpp](../tests/gaudi/smoke.cpp) for the exact form. Use the
-  explicit API for different loop structures, batched products and biases.
+  Either multiplication order is supported. Use a `size_t` loop counter with
+  unsigned dimensions or literals. An `int` loop needs literal K and N with
+  K × N fitting in signed 32 bits. See [smoke.cpp](../tests/gaudi/smoke.cpp).
+  Use the explicit API for different loop structures, batched products and biases.
 
 The following functions in `paras_gaudi` return `sycl::event`. All accept
 an optional final vector of dependencies. Shapes use row-major order and
@@ -166,8 +191,12 @@ Use `q.parasSYCL_enqueue_custom_operation` to enqueue native work in stream
 order. The returned event covers work submitted to that stream by the
 callback. A `handler::host_task` runs on a worker after earlier commands
 and dependencies complete. The event includes native work queued in the
-callback. Subsequent device submissions on the same queue can block until
-that task completes. Capture by value or keep referenced objects alive.
+callback. The runtime reuses a worker per busy stream and joins workers at
+normal process exit. Copies, fills and typed operations can queue behind a
+pending host task or host dependency. They return an event before executing.
+Execution errors on that path are asynchronous. Native custom operations
+may borrow caller state and can still block during submission. Capture by
+value or keep referenced objects alive. Drain queues before unloading code.
 Use `wait_and_throw()` to deliver task errors to the async handler. Without
 a handler, it rethrows the error. A plain wait only waits for completion.
 
@@ -219,9 +248,9 @@ operations, so it cannot validate DMA timing, the SDK ABI or installed GUIDs.
 | Test | Regression coverage |
 |---|---|
 | [smoke.cpp](../tests/gaudi/smoke.cpp) | Selection, queue copies, native waits, DMA, fill, bounds, interop, operations, zero K, nonuniform weights and warm launches without host transfers |
-| [regression.cpp](../tests/gaudi/regression.cpp) and [provider.cpp](../tests/gaudi/provider.cpp) | Hidden-library allocation and cross-boundary free, last-use waits, protected padding, failed frees, recovery, callback ordering and errors, eviction at 129 shapes |
-| [fallback.cpp](../tests/gaudi/fallback.cpp) | Rejection by default, explicit CPU fallback and safety checks for device memory |
-| [types.cpp](../tests/gaudi/types.cpp) and [teardown.cpp](../tests/gaudi/teardown.cpp) | Mixed-precision compilation, named kernels and late frees across translation units |
+| [regression.cpp](../tests/gaudi/regression.cpp) and [provider.cpp](../tests/gaudi/provider.cpp) | Hidden-library allocation and cross-boundary free, last-use waits, protected padding, failed frees, recovery, visibility, native address zero, gated cross-queue work, early free, async errors, event retention and eviction at 129 shapes |
+| [fallback.cpp](../tests/gaudi/fallback.cpp) | Rejection by default, mixed template specializations, signed zero, NaN, explicit CPU fallback and device memory safety |
+| [types.cpp](../tests/gaudi/types.cpp) and [teardown.cpp](../tests/gaudi/teardown.cpp) | Template and mixed-precision compilation under `-Werror`, named kernels, worker shutdown and late frees across translation units |
 
 The runner also checks transformed source and the queue-rewrite opt-out.
 A timeout guards the asynchronous ordering tests. Run with assertions enabled.
@@ -229,7 +258,7 @@ A timeout guards the asynchronous ordering tests. Run with assertions enabled.
 The hardware mode links `-lSynapse` and defaults to all visible Gaudi 2
 modules. On hcn04, confirm the installed 1.22.1 headers and libraries,
 run each available module, then check concurrent acquisition where supported.
-The hardware path adds f16 and bf16 cast and addition tests. Profile repeated
+The hardware path adds f16 and bf16 casts, addition and scaled addition. Profile repeated
 launches after warm-up for graph compilation, DMA traffic and stream overlap.
 Validate the full Python extension, process shutdown and CLAP dispatch on
 the target system after integrating the companion projects.

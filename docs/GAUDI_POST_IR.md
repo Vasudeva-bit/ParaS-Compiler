@@ -12,8 +12,18 @@ committing to a new ABI or a delivery date.
 | `ParaSGaudi.cpp` | Retain as a compatibility path during migration. Move proof of access patterns and operation semantics into typed analysis once IR provides them. |
 | `kem_gaudi/runtime.hpp` | Preserve public typed operations for Torch-ParaS and CLAP. Route both direct calls and compiler-generated calls through the same checked execution interface. |
 | `kem_gaudi/graph.hpp` | Keep standard TPC and MME recipes. Separate graph construction from executable caching so a group of operations can share one recipe. |
-| `kem_gaudi/device.hpp`, `stream.hpp` and USM hooks | Keep device selection, address translation, lifetimes, dependencies and error handling in the runtime. Resolve the cross-library ownership issue before expanding the ABI. |
+| `kem_gaudi/device.hpp`, `stream.hpp` and USM hooks | Keep device selection, address translation, lifetimes, dependencies and error handling in the runtime. Keep shared registry ownership and migrate C++ layout dependencies to versioned opaque handles before expanding the ABI. |
 | `tests/gaudi` | Reuse numeric and ordering checks across the legacy matcher, IR lowering and explicit APIs. Keep an independent CPU reference and hardware traces. |
+
+### Migration checks from the second audit
+
+Use the templated add, mixed float and double specializations, reversed GEMM
+and signed-zero tests as migration examples. Typed IR should allow per-instance
+decisions where one shared source edit currently forces all specializations
+to agree. Verify cross-translation-unit consistency before retiring that guard.
+Represent strides and byte offsets explicitly for view operations. Require
+bounds, alias and copy-back checks when the runtime cannot prove contiguity.
+Retain the gated worker and event tests for both lowering paths.
 
 ## Suggested milestones
 

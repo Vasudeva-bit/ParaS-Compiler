@@ -15,13 +15,57 @@ non-IR fixes.
 |---|---|
 | Hidden library ownership | One versioned registry in the discovery library shares card leases, initialization and USM. Tested with an independently built hidden-visibility provider and executable sharing one mock library. Unloading a provider with live objects or mixing incompatible C++ ABIs remains unsupported. |
 | Empty contraction | Zero K uses ordered zero initialization without touching the inputs. The normal bias and scaling path applies to addmm and linear. Tests cover empty batches of data, vector bias and device and shared destinations. |
-| Host task exceptions | Tasks now run on workers outside the submission lock. Tests delay a dependency, query the same queue, check ordering and verify single delivery with and without a handler. Device submission after a host task may block. Worker count and cross-queue contention still need stress testing. |
+| Host task exceptions | Tasks now run on workers outside the submission lock. Tests delay a dependency, query the same queue, check ordering and verify single delivery with and without a handler. Copies, fills and typed operations now defer behind pending host work. Borrowed native callbacks can block. Worker count and cross-queue contention still need stress testing. |
 | Bounds and recovery | Protected mapping padding is rejected. Failed free retains the record for retry and blocks reuse. Fault injection covers allocation, compilation, launch, record, stream drain, event and device synchronization and free. If both stream and device drain fail during destruction, the runtime logs and retains resources until process exit to avoid releasing live work. |
 | Synchronization and cache | Last-use events replace general device waits on free. Exported addresses and uncertain recovery retain conservative waits. Eviction waits only on the least recently used entry. Tests check call counts and reuse, not hardware speed. |
 
 **Current decision — continue hardware validation.** The mock confirms the
 listed behaviors. The target SDK, hardware concurrency, numerical edge cases
 and real performance still need independent evidence.
+
+## Independent audit follow-up at a915fa2
+
+On 18 December 2026 we checked the Gemini review against the code and local
+probes. The [opt-in suite](GAUDI.md#verification) exercises the changes below.
+No IR or framework changes are required to run it.
+
+| Finding | Decision and evidence |
+|---|---|
+| Templated kernels | Reproduced a simple templated add falling through to the unsupported-kernel assertion. The matcher now visits concrete instantiations and rewrites each source location once after checking agreement. Tests cover float and half at the same site, a templated handler, execution with device USM and a conflicting double specialization. Agreement is local to one translation unit. |
+| GEMM and floating-point semantics | Reversed operand order and checked literal dimensions now work with a rectangular, nonuniform reference product. An int counter requires a proven bound. Keep double arithmetic, unsafe pointer dereferences and unrewritable macro locations out of the matcher. The fallback test checks NaN and signed zero for `std::max(x, 0.f)`. Compare device ReLU, min and max with special values before claiming IEEE equivalence. |
+| Extension ABI | The `registry_v2` import includes the standard string and map types plus selected layout sizes. A matching executable linked. Changing libstdc++ to `_GLIBCXX_USE_CXX11_ABI=0` against the default build produced an undefined registry symbol. This catches some incompatible builds. Equal sizes cannot prove ABI compatibility. The registry still exposes C++ containers. |
+| Callback ordering and lifetime | The discovery library owns reusable FIFO workers. Independent active streams use separate workers. The pool grows with peak concurrent busy streams, drains at normal exit and rejects new jobs once stopping. Gated tests require submission to return before the gate opens, preserve order across two queues and verify delivery of a deferred bounds error. A teardown test leaves a callback queued at exit. Applications must drain work before unloading extensions or Synapse. |
+| Event retention | Gaudi queues periodically discard completed successes and reported failures. A test waits on individual events and checks that an earlier dependency is released. Outstanding work, explicitly retained dependency chains and unreported errors still consume memory. The separate `all_host_tasks()` list belongs to the non-Gaudi path. |
+| Allocation rollback | Use the reservation capacity consistently for unmapping. Linux already rounds the length to whole pages, so the earlier call did not establish a leak. Track device storage independently of its numerical address. Mock tests inject address zero for both user storage and scratch. |
+| Discovery and driver | Test distinct module IDs and device indices, intersected restrictions, malformed input, legacy query results and reported driver and memory. See [selection rules](GAUDI.md#build-and-select-a-card). Compile-only and shared-provider builds run with warnings treated as errors. |
+
+### Work still needed before production use
+
+1. **Validate the installed stack.** Run the hardware suite on each available
+   module with SynapseAI 1.22.1-97ec1a4. Capture actual GUIDs, parameter
+   layouts and failures for f16 and bf16 scaled addition and casts, fmin,
+   fmax, multi-axis reductions, GELU auxiliary output and vector bias
+   broadcast. Compare non-square products with a CPU reference. A sequential
+   pass over cards cannot establish simultaneous acquisition or overlap.
+2. **Measure framework behavior.** Shared USM stages operands on each operation.
+   Use device USM for resident chains. The opaque fallback guard stays in
+   place because a captured pointer can hide device memory. Framework fallback
+   needs explicit transfers, alias checks and copy-back. Track HBM use, DMA,
+   graph compilations and worker count under sustained multi-stream load.
+3. **Reduce the ABI surface.** Move allocator, stream and recipe ownership into
+   one library behind versioned opaque handles and C operations. Keep the SDK
+   out of public headers where feasible. Test missing libraries, incompatible
+   extensions, unload order and simultaneous providers before changing the
+   packaging contract. A shared queue abstraction would affect other backends
+   and needs separate upstream review.
+4. **Optimize from hardware traces.** Compare a multi-node GEMM and bias graph
+   with the current explicit launches. Check numerical behavior and workspace
+   before adopting it. Verify cross-stream recipe safety before sharing a
+   cache per card. Measure scratch growth stalls and cache lookup cost before
+   adding more synchronization, extra streams or a new eviction structure.
+5. **Improve diagnostics.** Distinguish unsupported indexing, dtype changes
+   and conflicting template instantiations at the user's lambda. Preserve
+   explicit fallback and negative compilation tests.
 
 ## Original review at 746d88d
 

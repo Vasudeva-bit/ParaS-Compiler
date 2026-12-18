@@ -26,7 +26,10 @@ float *allocate_in_another_tu(sycl::queue &);
 struct LatePool {
   sycl::queue *q = nullptr;
   float *ptr = nullptr;
+  bool completed = false;
   ~LatePool() {
+    if (q)
+      assert(completed);
     if (ptr)
       sycl::free(ptr, *q);
     delete q;
@@ -41,4 +44,8 @@ extern "C" void exercise_pool() {
   float value = 0;
   pool.q->copy(pool.ptr, &value, 1).wait();
   assert(value == 42.f);
+  // No explicit wait. The runtime must drain the worker before this older
+  // static pool and the linked mock library are torn down.
+  pool.q->submit(
+      [](sycl::handler &h) { h.host_task([] { pool.completed = true; }); });
 }

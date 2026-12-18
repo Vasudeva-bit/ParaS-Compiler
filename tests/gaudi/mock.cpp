@@ -54,6 +54,7 @@ struct InternalRecipeHandle : InternalGraphHandle {};
 int compiles, launches, waits, synced, copies, device_allocs;
 static int live_tensors;
 int device_syncs, event_syncs, acquisitions;
+bool zero_hbm;
 bool fail_alloc, fail_free, fail_device_sync, fail_event_sync, fail_record,
     fail_stream_sync, fail_launch, fail_compile;
 
@@ -91,7 +92,7 @@ synStatus synDeviceMalloc(synDeviceId, uint64_t n, uint64_t, uint32_t,
     return synFail;
   }
   ++device_allocs;
-  *p = uintptr_t(std::malloc(n));
+  *p = inject(zero_hbm) ? 0 : uintptr_t(std::malloc(n));
   return synSuccess;
 }
 synStatus synDeviceFree(synDeviceId, uint64_t p, uint32_t) {

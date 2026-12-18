@@ -16,6 +16,23 @@ for release decisions and [the IR plan](GAUDI_POST_IR.md) for future compiler wo
 | `6847c7b` | Device and allocation lifetime in `kem_gaudi/device.hpp`, DMA and events in `stream.hpp`, recipes in `graph.hpp`, typed operations and handler integration in `runtime.hpp`. |
 | `fd714dd` | `ParaSGaudi.cpp` matches individual lambdas. Keeping the outer queue and command group preserves local declarations, range evaluation, explicit dependencies and returned events. |
 | `746d88d` | Build guide and tests for mocks, sanitizer runs, shared-library teardown and hardware. |
+| `2ffe387` and `a915fa2` | Shared ownership, allocation fences, retryable failures, empty contractions, asynchronous errors, targeted recipe eviction and SDK-free regressions. |
+| [Follow-up to a915fa2](GAUDI_AUDIT.md#independent-audit-follow-up-at-a915fa2) | Template matching, compile-only flags, ABI guard, worker reuse, deferred submissions, discovery filters and remaining production risks. |
+
+### Upgrade checks for extension authors
+
+Reinstall the compiler, discovery library and headers together. Rebuild
+every Gaudi extension. A missing `registry_v1` or `registry_v2` symbol can
+indicate stale binaries, different library search paths or incompatible
+C++ build settings. Compare `ldd` output and inspect the registry import
+and export with `nm -DC`. Do not bypass the guard by aliasing symbols.
+
+Select modules before the first discovery query. Test both ID namespaces
+on your deployment. A container's physical index can differ from its module
+ID. See [device selection](GAUDI.md#build-and-select-a-card). Record the
+driver, memory, SDK build, visible cards and any restrictions with results.
+Keep all callback code loaded through completion. Inspect asynchronous
+errors with `wait_and_throw()` before releasing pools.
 
 ### Lessons carried forward from v0.1
 
@@ -33,7 +50,7 @@ for release decisions and [the IR plan](GAUDI_POST_IR.md) for future compiler wo
 - Late extension pool destruction previously accessed a destroyed USM map.
   The registry and lock now survive static destruction. Extracting a record
   avoids default device discovery during free. This protects teardown within
-  one registry. Sharing an allocator across libraries needs separate validation.
+  one registry. The hidden-provider mock checks cross-library frees. Real extension unloading still needs validation.
 - Release tensor references before destroying the graph. The graph invalidates
   connected handles. Keep graph-local GELU output separate from persistent I/O.
 - Preserve the working SDK conventions from hcn04. Link `-lSynapse`, use
@@ -51,7 +68,7 @@ Gaudi-specific paths do not repair the general CPU or mixed-GPU cases.
 | High, `include/kem/threadpool.hpp` 550–556 | CPU handler copies and fills via memcpy/memset execute immediately despite `deps_`. A probe copied 42 before a pending dependency was fulfilled. The memset path has the same omission by inspection. | Honor dependency completion before both operations. Test a delayed producer, both memory commands, and their returned events with queue rewriting disabled. |
 | High, `include/kem/usm_core.hpp` 97–99 and 118–138 | The host path assumes at least 256-byte natural alignment from malloc. In one run 31 of 32 simultaneously live 32-byte host allocations failed requested 256-byte alignment. Counts depend on the allocator. | Use a guaranteed host alignment or checked over-allocation and retain the original base. Test powers of two through page size, zero size, overflow, interior queries and free. |
 | Medium, `include/sycl/device.hpp` 503–505 and 1185 onward | Equality and hash use ordinal and device category. CUDA 0 and HIP 0 can compare equal when both are visible. This is a code finding without a mixed-GPU run. | Include backend in equality and hashing. With all devices visible, insert two different backends at ordinal zero into an unordered set and require two entries. |
-| Low, compiler link arguments | Compile-only invocations produced Clang unused linker input warnings for discovery library flags. This can affect builds using warnings as errors. | Check arguments for compile-only, syntax-only, shared-library and executable modes before changing common driver behavior. |
+| Low, compiler link arguments | Compile-only invocations produced Clang unused linker input warnings for discovery library flags. This can affect builds using warnings as errors. | Fixed for Gaudi only. Check compile-only, syntax-only, shared-library and executable modes before changing common driver behavior. |
 
 To repeat the CPU dependency probe, create a pending event using
 `sycl::event::paras_async(gate.get_future().share(), {})` with a

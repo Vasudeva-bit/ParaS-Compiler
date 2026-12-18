@@ -20,7 +20,7 @@ if [[ ${1:-} == hardware ]]; then
   "$work/smoke"
   exit
 fi
-unset GAUDI_TEST_MODULE
+unset GAUDI_TEST_MODULE GAUDI_TEST_LEGACY HABANA_VISIBLE_DEVICES HABANA_VISIBLE_MODULES
 if [[ -z ${SYNAPSE_INCLUDE:-} && ! -f "$sdk/synapse_api.h" ]]; then
   echo "No installed SDK detected. Using test-only mock declarations."
   cc+=(-DPARAS_TEST_STUBS "-I$PWD/stubs")
@@ -30,15 +30,30 @@ if [[ ${1:-} == sanitize ]]; then
   cc+=(-fsanitize=address,undefined -fno-omit-frame-pointer)
   host+=(-fsanitize=address,undefined -fno-omit-frame-pointer)
 fi
-printf '#!/bin/sh\necho "Intel Gaudi 2, 2"\necho "HL-225, 5"\n' >"$work/hl-smi"
+cat >"$work/hl-smi" <<'EOF'
+#!/bin/sh
+if [ "${GAUDI_TEST_LEGACY:-}" = 1 ]; then
+  [ "$2" = name,module_id ] || { echo "Unsupported field"; exit 1; }
+  echo "HL-225, 5"
+else
+  echo "Intel Gaudi 2, 2, 7, 95000, mock-v1"
+  echo "HL-225, 5, 3, 96000, mock-v2"
+fi
+EOF
 chmod +x "$work/hl-smi"
 export PATH="$work:$PATH" PARAS_GAUDI_AS_GPU=1
 "${host[@]}" -fPIC -c mock.cpp -o "$work/mock.o"
 # Separate consumers must use one mock Synapse library and discovery runtime.
 links=("-L$work" "-Wl,-rpath,$work")
 "${host[@]}" -shared "$work/mock.o" -o "$work/libsynmock.so"
-"${cc[@]}" -shared -fPIC -fvisibility=hidden provider.cpp "${links[@]}" -lsynmock -o "$work/libprovider.so"
+"${cc[@]}" -Werror -shared -fPIC -fvisibility=hidden provider.cpp "${links[@]}" -lsynmock -o "$work/libprovider.so"
 "${cc[@]}" regression.cpp "${links[@]}" -lprovider -lsynmock -o "$work/regression"
+HABANA_VISIBLE_MODULES=5 "$work/regression" 5
+HABANA_VISIBLE_DEVICES=7 "$work/regression" 2
+HABANA_VISIBLE_DEVICES=3 HABANA_VISIBLE_MODULES=2 "$work/regression" none
+HABANA_VISIBLE_MODULES=2,invalid "$work/regression" none
+GAUDI_TEST_LEGACY=1 HABANA_VISIBLE_DEVICES=5 "$work/regression" none
+GAUDI_TEST_LEGACY=1 HABANA_VISIBLE_MODULES=5 "$work/regression" legacy
 timeout 60 "$work/regression"
 PARAS_NO_QUEUE_REWRITE=1 "${cc[@]}" -DPARAS_TEST_MOCK smoke.cpp "$work/mock.o" -o "$work/smoke"
 "$work/smoke"
@@ -52,10 +67,10 @@ fi
 grep -q 'Unsupported Gaudi kernel' "$work/rejection"
 "${cc[@]}" -DPARAS_GAUDI_HOST_FALLBACK fallback.cpp "$work/mock.o" -o "$work/fallback"
 "$work/fallback"
-"${cc[@]}" -fPIC -c types.cpp -o "$work/types.o"
+"${cc[@]}" -Werror -fPIC -c types.cpp -o "$work/types.o"
 "${cc[@]}" -fPIC -c teardown.cpp -o "$work/teardown.o"
 "${cc[@]}" -shared "$work/types.o" "$work/teardown.o" "$work/mock.o" -o "$work/libpool.so"
 echo 'extern "C" void exercise_pool(); int main(){exercise_pool();}' >"$work/main.cpp"
 "${host[@]}" "$work/main.cpp" "-L$work" "-Wl,-rpath,$work" -lpool -o "$work/exit"
-"$work/exit"
+timeout 30 "$work/exit"
 echo 'Gaudi mock tests passed'
