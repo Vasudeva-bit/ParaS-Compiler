@@ -47,7 +47,17 @@ struct registry {
   std::map<int, std::shared_ptr<card>> borrowed;
 };
 
-// A single exported owner across DSOs, including -fvisibility=hidden clients.
-// Change the symbol version if the shared layout changes.
-__attribute__((visibility("default"))) registry &registry_v1();
+// Include the standard library namespace, string ABI, debug containers and
+// shared layouts in the imported symbol. Incompatible builds must not bind
+// silently. The rest of ParaS still requires a compatible C++ toolchain.
+template <class String, class Map, size_t... Sizes> struct abi_tag {};
+using registry_abi = abi_tag<std::string, std::map<int, int>, sizeof(registry),
+                             sizeof(usm_record), sizeof(sycl::device),
+                             sizeof(std::mutex), sizeof(std::once_flag)>;
+__attribute__((visibility("default"))) registry &registry_v2(registry_abi = {});
+
+// Ownership of the opaque job passes to the runtime only on success.
+extern "C" __attribute__((visibility("default"))) bool
+paras_gaudi_post(const void *stream, void *job,
+                 void (*run)(void *) noexcept) noexcept;
 } // namespace paras_gaudi::detail

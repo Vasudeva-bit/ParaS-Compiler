@@ -68,7 +68,7 @@ inline std::shared_ptr<card> acquire(const sycl::device &dev,
     throw std::invalid_argument("Expected a Gaudi queue or device");
   // Keep the registry alive for extension destructors. The last allocation or
   // stream releases its card. Synapse itself may be shared with other clients.
-  auto &state = registry_v1();
+  auto &state = registry_v2();
   std::lock_guard guard(state.device_mutex);
   std::call_once(state.initialized, [] {
     auto status = synInitialize();
@@ -151,6 +151,8 @@ struct allocation {
   size_t capacity;
   uint64_t raw_hbm = 0;
   uint64_t hbm = 0;
+  const bool is_device;
+  std::atomic<unsigned> pending{0};
   bool exported = false;
   bool releasing = false;
   bool quarantined = false;
@@ -165,7 +167,7 @@ struct allocation {
   }
 
   allocation(const sycl::device &dev, bool device, size_t bytes, size_t mask)
-      : owner(acquire(dev)), capacity(bytes) {
+      : owner(acquire(dev)), capacity(bytes), is_device(device) {
     if (device) {
       static const size_t page = getpagesize();
       if (!page || bytes > SIZE_MAX - (page - 1))
@@ -176,7 +178,7 @@ struct allocation {
       if (base == MAP_FAILED)
         throw std::bad_alloc();
       if (synDeviceMalloc(owner->id, bytes, 0, 0, &raw_hbm) != synSuccess) {
-        munmap(base, bytes);
+        munmap(base, capacity);
         throw std::bad_alloc();
       }
       hbm = (raw_hbm + mask) & ~mask;
@@ -185,10 +187,10 @@ struct allocation {
   }
   allocation(const allocation &) = delete;
   synStatus release() {
-    auto status = hbm ? synDeviceFree(owner->id, raw_hbm, 0)
-                      : synHostFree(owner->id, base, 0);
+    auto status = is_device ? synDeviceFree(owner->id, raw_hbm, 0)
+                            : synHostFree(owner->id, base, 0);
     if (status == synSuccess) {
-      if (hbm)
+      if (is_device)
         munmap(base, capacity);
       base = nullptr;
     }

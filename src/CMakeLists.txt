@@ -47,7 +47,8 @@ add_library(DeviceDiscoveryModule SHARED
 	pruntime_system/gpu_detection.cpp
 )
 
-target_link_libraries(DeviceDiscoveryModule PRIVATE "" dl)
+find_package(Threads REQUIRED)
+target_link_libraries(DeviceDiscoveryModule PRIVATE Threads::Threads dl)
 target_include_directories(DeviceDiscoveryModule PUBLIC 
 	$<BUILD_INTERFACE:${PARAS_INCLUDE_DIR}>
 	$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/../include>

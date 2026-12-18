@@ -21,6 +21,7 @@
 #ifndef __PARAS_EVENT_HPP__
 #define __PARAS_EVENT_HPP__
 
+#include <algorithm>
 #include <memory>
 #include <functional>
 #include <type_traits>
@@ -282,6 +283,9 @@ inline event_state::~event_state() {
 struct pending_events {
   std::mutex mtx;
   std::vector<event> events;
+#if PARAS_GAUDI_BACKEND
+  size_t next_prune = 64;
+#endif
 
   std::mutex tail_mtx;
   event tail;
@@ -302,6 +306,15 @@ struct pending_events {
     if (e.paras_host_complete() && !e.paras_state()->error)
       return;
     std::lock_guard<std::mutex> lock(mtx);
+#if PARAS_GAUDI_BACKEND
+    if (events.size() >= next_prune) {
+      std::erase_if(events, [](const event &old) {
+        return old.paras_host_complete() &&
+               (!old.paras_state()->error || old.paras_state()->reported);
+      });
+      next_prune = std::max<size_t>(64, 2 * events.size());
+    }
+#endif
     events.push_back(e);
   }
   std::vector<event> finished;
@@ -310,6 +323,9 @@ struct pending_events {
     {
       std::lock_guard<std::mutex> lock(mtx);
       todo.swap(events);
+#if PARAS_GAUDI_BACKEND
+      next_prune = 64;
+#endif
     }
     for (auto &e : todo) {
       e.wait();

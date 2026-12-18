@@ -128,10 +128,12 @@ public:
     gaudi_ = std::move(stream);
   }
 
-  template <class F> void paras_gaudi_enqueue(F fn) {
+  template <class F>
+  void paras_gaudi_enqueue(F fn,
+                           std::initializer_list<const void *> operands = {}) {
     if (!gaudi_)
       throw std::invalid_argument("Gaudi operation requires a queue");
-    result_ = paras_gaudi::detail::stream::enqueue(gaudi_, deps_, fn);
+    result_ = paras_gaudi::detail::stream::enqueue(gaudi_, deps_, fn, operands);
   }
 
   void paras_gaudi_fallback() {
@@ -141,7 +143,7 @@ public:
     // A generic closure is opaque and may capture pointers indirectly.
     std::lock_guard records(detail::usm_mutex());
     for (auto &[addr, r] : detail::usm_records())
-      if (r.gaudi && r.gaudi->hbm)
+      if (r.gaudi && r.gaudi->is_device)
         throw std::runtime_error("Gaudi host fallback requires host-accessible "
                                  "memory. Device USM is still allocated.");
   }
@@ -365,7 +367,7 @@ public:
   }
   template <typename T> void fill(T *ptr, const T &pattern, std::size_t count) {
 #if PARAS_GAUDI_BACKEND
-    paras_gaudi_enqueue([&](auto &s) { s.fill(ptr, pattern, count); });
+    paras_gaudi_enqueue([=](auto &s) { s.fill(ptr, pattern, count); }, {ptr});
 #else
     const T value = pattern;
     parallel_for<detail::paras_internal_kernel>(

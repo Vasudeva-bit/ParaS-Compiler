@@ -41,10 +41,10 @@ namespace detail {
 #if PARAS_GAUDI_BACKEND
 using usm_record = paras_gaudi::detail::usm_record;
 inline std::mutex &usm_mutex() {
-  return paras_gaudi::detail::registry_v1().usm_mutex;
+  return paras_gaudi::detail::registry_v2().usm_mutex;
 }
 inline auto &usm_records() {
-  return paras_gaudi::detail::registry_v1().records;
+  return paras_gaudi::detail::registry_v2().records;
 }
 #else
 struct usm_record {
@@ -191,6 +191,8 @@ inline bool usm_raw_free(void *ptr) {
     if (auto storage = it->second.gaudi) {
       if (storage->releasing)
         throw std::logic_error("Concurrent Gaudi USM free");
+      if (storage->pending.load())
+        throw std::logic_error("Wait for deferred Gaudi commands before free");
       storage->releasing = true;
       // Keep the address registered through failures. No registry lock is
       // held while waiting on other queues. A failed free can be retried.

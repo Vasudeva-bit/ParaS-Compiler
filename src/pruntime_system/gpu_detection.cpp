@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <sstream>
 #include <vector>
 
 namespace paras_extension {
@@ -497,34 +498,93 @@ std::vector<sycl::device> detect_amd_gpus() {
   return out;
 }
 
-// Module IDs are stable even when PCI order differs from hl-smi indices
-// or a container sees only a subset of cards.
+namespace {
+template <class Int> bool gaudi_number(const std::string &s, Int &value) {
+  auto end = s.data() + s.size();
+  auto result = std::from_chars(s.data(), end, value);
+  return result.ec == std::errc{} && result.ptr == end && value >= 0;
+}
+
+// Module IDs and device indices are different namespaces. Never fall back
+// to all cards on a malformed restriction, or infer an index from row order.
+bool gaudi_visible(const char *variable, int id) {
+  const auto *env = std::getenv(variable);
+  if (!env)
+    return true;
+  std::string list(env);
+  trim_inplace(list);
+  if (list == "all")
+    return true;
+  bool found = false;
+  size_t begin = 0;
+  for (;;) {
+    auto comma = list.find(',', begin);
+    auto field = list.substr(begin, comma - begin);
+    trim_inplace(field);
+    int value;
+    if (!gaudi_number(field, value))
+      return false;
+    found |= value == id;
+    if (comma == std::string::npos)
+      return found;
+    begin = comma + 1;
+  }
+}
+} // namespace
+
+// Query physical IDs even when only a subset of the host is visible.
 std::vector<sycl::device> detect_gaudi2_accelerators() {
   static const auto *cards = [] {
     auto *out = new std::vector<sycl::device>();
 #ifdef __linux__
     std::vector<std::string> rows;
-    run_cmd_lines_cached(
-        "hl-smi -Q name,module_id --format=csv,noheader,nounits 2>/dev/null",
-        rows);
+    for (auto tool : {"hl-smi", "/usr/bin/hl-smi"}) {
+      for (auto fields : {"name,module_id,index,memory.total,driver_version",
+                          "name,module_id,index", "name,module_id"}) {
+        std::string command = std::string(tool) + " -Q " + fields +
+                              " --format=csv,noheader,nounits 2>/dev/null";
+        rows.clear();
+        if (run_cmd_lines(command.c_str(), rows) &&
+            std::any_of(rows.begin(), rows.end(), [](const auto &row) {
+              return row.find(',') != std::string::npos;
+            }))
+          break;
+        rows.clear();
+      }
+      if (!rows.empty())
+        break;
+    }
     for (const auto &row : rows) {
-      const auto comma = row.rfind(',');
-      if (comma == std::string::npos)
+      std::istringstream csv(row);
+      std::vector<std::string> fields;
+      for (std::string value; std::getline(csv, value, ',');)
+        fields.push_back(std::move(value));
+      if (fields.size() < 2)
         continue;
-      const auto name = to_lower(row.substr(0, comma));
+      for (auto &field : fields)
+        trim_inplace(field);
+      const auto name = to_lower(fields[0]);
       if (name.find("gaudi 2") == std::string::npos &&
           name.find("gaudi2") == std::string::npos &&
           name.find("hl-225") == std::string::npos)
         continue;
-      auto id = row.substr(comma + 1);
-      trim_inplace(id);
-      int module = -1;
-      const auto end = id.data() + id.size();
-      const auto result = std::from_chars(id.data(), end, module);
-      if (result.ec != std::errc{} || result.ptr != end || module < 0)
+      int module = -1, index = -1;
+      if (!gaudi_number(fields[1], module))
         continue;
+      if (fields.size() >= 3 && !gaudi_number(fields[2], index))
+        index = -1;
+      if (!gaudi_visible("HABANA_VISIBLE_MODULES", module) ||
+          !gaudi_visible("HABANA_VISIBLE_DEVICES", index))
+        continue;
+      uint64_t mib = 0;
+      const uint64_t memory = fields.size() >= 4 &&
+                                      gaudi_number(fields[3], mib) && mib &&
+                                      mib <= (UINT64_MAX >> 20)
+                                  ? mib << 20
+                                  : 96ULL << 30;
+      auto driver = fields.size() >= 5 ? fields[4] : "unknown";
       out->emplace_back(device_ctor_tag{}, "Intel Gaudi 2", "Intel Gaudi",
-                        "unknown", "SynapseAI", 24, 1024, 96ULL << 30,
+                        driver, "SynapseAI", 24, 1024, memory,
                         sycl::info::local_mem_type::local, false, false, true,
                         module, true, false, true);
     }

@@ -23,6 +23,7 @@
 #include "kem/usm_core.hpp"
 #include "sycl/event.hpp"
 #include <array>
+#include <optional>
 #include <utility>
 #include <algorithm>
 
@@ -45,7 +46,7 @@ inline address resolve(const card &owner, const void *ptr, size_t bytes,
   // Aligned device tokens can have inaccessible padding on both sides.
   if (it != records.end()) {
     auto &next = it->second;
-    if (next.gaudi && next.gaudi->hbm &&
+    if (next.gaudi && next.gaudi->is_device &&
         (p >= uintptr_t(next.base) || bytes > uintptr_t(next.base) - p))
       throw std::out_of_range("Gaudi operation overlaps device reservation");
   }
@@ -55,7 +56,7 @@ inline address resolve(const card &owner, const void *ptr, size_t bytes,
     const auto offset = p - it->first;
     if (r.gaudi &&
         (offset < r.bytes ||
-         (r.gaudi->hbm &&
+         (r.gaudi->is_device &&
           (offset == r.bytes || p - uintptr_t(r.base) < r.gaudi->capacity)))) {
       if (offset > r.bytes || bytes > r.bytes - offset)
         throw std::out_of_range("Gaudi operation exceeds USM allocation");
@@ -74,7 +75,7 @@ inline address resolve(const card &owner, const void *ptr, size_t bytes,
       } else {
         storage.exported = true;
       }
-      if (r.gaudi->hbm)
+      if (r.gaudi->is_device)
         return {r.gaudi->hbm + offset, true, false};
       return {p, false, true};
     }
@@ -115,46 +116,99 @@ struct stream : sycl::detail::queue_gpu_state {
     return lock;
   }
 
+  // A queued command has not yet recorded its native event. Reject premature
+  // frees in this interval rather than resolving a stale token as host RAM.
+  struct pending_uses {
+    std::vector<std::shared_ptr<allocation>> allocations;
+    void pin(std::initializer_list<const void *> operands) {
+      std::lock_guard lock(sycl::detail::usm_mutex());
+      auto &records = sycl::detail::usm_records();
+      for (auto ptr : operands) {
+        if (!ptr)
+          continue;
+        auto p = uintptr_t(ptr);
+        auto it = records.upper_bound(p);
+        if (it == records.begin())
+          continue;
+        --it;
+        auto &r = it->second;
+        if (!r.gaudi || p - it->first >= r.bytes)
+          continue;
+        if (r.gaudi->releasing || r.gaudi->quarantined)
+          throw std::logic_error(
+              "Gaudi USM unavailable pending successful free");
+        allocations.push_back(r.gaudi);
+        ++r.gaudi->pending;
+      }
+    }
+    ~pending_uses() {
+      for (auto &a : allocations)
+        --a->pending;
+    }
+  };
+
   template <class Fn>
   static sycl::event host_task(std::shared_ptr<stream> s,
-                               const std::vector<sycl::event> &deps, Fn fn) {
+                               const std::vector<sycl::event> &deps, Fn fn,
+                               bool deferred_native = false) {
     std::promise<void> done;
     auto future = done.get_future().share();
     auto result = sycl::event::paras_async(future, deps);
     std::lock_guard lock(s->submission_mutex);
-    auto previous = s->host_tail;
-    std::thread worker([s, previous, state = result.paras_state(),
-                        fn = std::move(fn), done = std::move(done)]() mutable {
-      if (previous.valid())
-        previous.wait();
+    auto work = [s, deferred_native, state = result.paras_state(),
+                 fn = std::optional<Fn>(std::move(fn))]() mutable {
       try {
-        sycl::event::wait(state->deps);
         {
           std::lock_guard lock(s->submission_mutex);
           s->host_thread = std::this_thread::get_id();
+        }
+        sycl::event::wait(state->deps);
+        if (!deferred_native) {
+          std::lock_guard lock(s->submission_mutex);
           s->sync();
         }
         state->prof_start.store(sycl::event::paras_now_ns());
-        fn(*s);
+        (*fn)(*s);
       } catch (...) {
         state->error = std::current_exception();
       }
       {
         std::lock_guard lock(s->submission_mutex);
-        // Include native work enqueued by an interop callback in its event.
+        // Interop may enqueue arbitrary native work. A deferred command
+        // already waited for its own recording on this stream.
         try {
-          s->sync();
+          if (!deferred_native || state->error)
+            s->sync();
         } catch (...) {
           if (!state->error)
             state->error = std::current_exception();
         }
+      }
+      // Capture destructors may query this queue too.
+      fn.reset();
+      {
+        std::lock_guard lock(s->submission_mutex);
         s->host_thread = {};
       }
       state->prof_end.store(sycl::event::paras_now_ns());
-      done.set_value();
-    });
+    };
+    // Drop captured operands, user closures and stream references before
+    // publishing completion to consumers or extension teardown code.
+    struct Job {
+      decltype(work) run;
+      std::promise<void> done;
+    };
+    auto job = std::make_unique<Job>(std::move(work), std::move(done));
+    if (!paras_gaudi_post(s.get(), job.get(), [](void *data) noexcept {
+          std::unique_ptr<Job> owned(static_cast<Job *>(data));
+          auto ready = std::move(owned->done);
+          owned->run();
+          owned.reset();
+          ready.set_value();
+        }))
+      throw std::runtime_error("Cannot schedule Gaudi host task");
+    job.release();
     s->host_tail = future;
-    worker.detach();
     return result;
   }
   static constexpr size_t event_capacity = 64;
@@ -246,7 +300,7 @@ struct stream : sycl::detail::queue_gpu_state {
       synEventDestroy(static_cast<synEventHandle>(e));
     recipes.clear();
     for (auto &b : buffers)
-      if (b.ptr)
+      if (b.bytes)
         synDeviceFree(owner->id, b.ptr, 0);
     if (bounce)
       synHostFree(owner->id, bounce, 0);
@@ -265,7 +319,7 @@ struct stream : sycl::detail::queue_gpu_state {
       return 0;
     auto &b = buffers.at(slot);
     if (bytes > b.bytes) {
-      if (b.ptr) {
+      if (b.bytes) {
         sync();
         check(synDeviceFree(owner->id, b.ptr, 0), "synDeviceFree(scratch)");
         b = {};
@@ -280,7 +334,37 @@ struct stream : sycl::detail::queue_gpu_state {
 
   template <class Fn>
   static sycl::event enqueue(const std::shared_ptr<stream> &s,
-                             const std::vector<sycl::event> &deps, Fn fn) {
+                             const std::vector<sycl::event> &deps, Fn fn,
+                             std::initializer_list<const void *> operands) {
+    // Only defer value-owned commands. Native interop callbacks can borrow
+    // caller state and must be invoked before returning to the caller.
+    if (operands.size()) {
+      std::lock_guard lock(s->submission_mutex);
+      const auto pending = [](const auto &f) {
+        return f.valid() &&
+               f.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+      };
+      if (s->host_thread != std::this_thread::get_id() &&
+          (pending(s->host_tail) ||
+           std::any_of(deps.begin(), deps.end(), [&](const auto &d) {
+             return pending(d.paras_state()->done);
+           }))) {
+        auto pins = std::make_unique<pending_uses>();
+        pins->pin(operands);
+        return host_task(
+            s, deps,
+            [s, fn = std::move(fn), pins = std::move(pins)](stream &) mutable {
+              enqueue_now(s, {}, fn).wait();
+            },
+            true);
+      }
+    }
+    return enqueue_now(s, deps, fn);
+  }
+
+  template <class Fn>
+  static sycl::event enqueue_now(const std::shared_ptr<stream> &s,
+                                 const std::vector<sycl::event> &deps, Fn &fn) {
     // A foreign device or a host future needs a host wait, outside the lock.
     for (const auto &dep : deps) {
       auto gpu = dep.paras_state()->gpu;

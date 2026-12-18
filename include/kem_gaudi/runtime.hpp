@@ -33,9 +33,11 @@ inline synStreamHandle get_native<backend::gaudi, queue>(const queue &q) {
 }
 
 inline void handler::memcpy(void *dest, const void *src, size_t bytes) {
-  paras_gaudi_enqueue([&](auto &s) {
-    s.copy(s.operand(dest, bytes), s.operand(src, bytes), bytes);
-  });
+  paras_gaudi_enqueue(
+      [=](auto &s) {
+        s.copy(s.operand(dest, bytes), s.operand(src, bytes), bytes);
+      },
+      {dest, src});
 }
 inline void handler::memset(void *ptr, int value, size_t bytes) {
   fill(static_cast<unsigned char *>(ptr), static_cast<unsigned char>(value),
@@ -101,7 +103,8 @@ operation reduction(op kind, const T *x, T *out, unsigned axes) {
 
 inline void execute(sycl::handler &h, const shape &dims,
                     detail::operation cmd) {
-  h.paras_gaudi_enqueue([&](auto &s) { cmd.run(s, dims); });
+  h.paras_gaudi_enqueue([=](auto &s) { cmd.run(s, dims); },
+                        {cmd.x, cmd.y, cmd.out, cmd.bias});
 }
 
 inline sycl::event execute(sycl::queue &q, const shape &dims,
